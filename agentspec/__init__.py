@@ -11,6 +11,10 @@ Usage:
 
     report = spec.check(session)
     report.assert_all_pass()
+
+v0.3 adds argument-aware matching (`where=`), severities + a 3-way Decision,
+human-in-the-loop gates (`requires_approval`), live enforcement (GuardedSession),
+and ready-made safety packs. All additive and backwards compatible.
 """
 
 from agentspec.contracts import (
@@ -20,9 +24,13 @@ from agentspec.contracts import (
     ContractResult,
     ToolCall,
     Verdict,
+    Severity,
+    Decision,
 )
+from agentspec.runtime import GuardedSession, guarded, Blocked, ApprovalRequired
+from agentspec import matchers, packs
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __all__ = [
     "AgentSession",
     "ContractSet",
@@ -30,4 +38,13 @@ __all__ = [
     "ContractResult",
     "ToolCall",
     "Verdict",
+    "Severity",
+    "Decision",
+    "GuardedSession",
+    "guarded",
+    "Blocked",
+    "ApprovalRequired",
+    "matchers",
+    "packs",
+    "__version__",
 ]

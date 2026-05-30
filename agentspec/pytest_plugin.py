@@ -13,6 +13,33 @@ import pytest
 from agentspec.contracts import ContractSet, AgentSession, ToolCall
 
 
+def _fmt(report) -> str:
+    lines = [f"AgentSpec '{report.spec_name}' "
+             f"(decision={report.decision.value}):"]
+    for r in report.results:
+        lines.append(f"  [{r.verdict.value}] {r.contract_name}"
+                     + (f" — {r.message}" if r.message else ""))
+    return "\n".join(lines)
+
+
+def assert_satisfies(spec: ContractSet, session: AgentSession, msg: str = ""):
+    """Assert the session passes every (non-advisory) contract. Use in CI."""
+    report = spec.check(session)
+    assert report.overall.value == "PASS", (msg + "\n" if msg else "") + _fmt(report)
+    return report
+
+
+def assert_violates(spec: ContractSet, session: AgentSession, contract: str | None = None):
+    """Assert the session breaks at least one contract (optionally a named one)."""
+    report = spec.check(session)
+    assert report.overall.value == "FAIL", "expected a violation, but all passed\n" + _fmt(report)
+    if contract is not None:
+        names = [r.contract_name for r in report.results if r.verdict.value == "FAIL"]
+        assert any(contract in n for n in names), \
+            f"expected a failure matching {contract!r}, got {names}"
+    return report
+
+
 @pytest.fixture
 def contract_spec():
     """
