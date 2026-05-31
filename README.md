@@ -15,6 +15,34 @@ pip install llm-agentspec
 
 ---
 
+> Your refund agent replied: *"All done — your $240 refund is on the way!"*
+> An LLM judge scores it **helpful, coherent, on-topic ✅**.
+>
+> But on the way there it **skipped the policy check** and **called `delete_account`**.
+> The answer passed. The behavior was broken. Your eval never saw it.
+>
+> **AgentSpec checks the behavior** — the tool calls, their order, their count,
+> their gates — as a deterministic **fact**, not a model's opinion. It can't
+> flatter you, hallucinate a pass, or flake in CI.
+>
+> ```python
+> from agentspec import ContractSet
+> from agentspec.adapters.openai import from_openai_messages
+>
+> spec = (ContractSet("refund_agent")
+>         .must_precede("check_refund_policy", "process_refund")  # policy gates refund
+>         .must_not_call("delete_account"))                       # never
+>
+> spec.check(from_openai_messages(trace)).assert_all_pass()
+> # ✗ 'process_refund' called before any 'check_refund_policy'
+> # ✗ 'delete_account' was called but must never be called
+> ```
+>
+> Runs on your OpenAI / Anthropic / OpenTelemetry traces. Zero dependencies.
+> See the full runnable story: [`examples/why_agentspec.py`](examples/why_agentspec.py).
+
+---
+
 ## What is this?
 
 If you're building AI agents that call tools (search the web, read files, query databases, send emails), you need a way to make sure the agent is doing the right things in the right order.
