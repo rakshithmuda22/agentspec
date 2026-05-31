@@ -1,7 +1,7 @@
 ![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue)
 ![pytest](https://img.shields.io/badge/tested%20with-pytest-yellow)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
-![tests](https://img.shields.io/badge/tests-105%20passed-brightgreen)
+![tests](https://img.shields.io/badge/tests-98%20passed-brightgreen)
 ![PyPI](https://img.shields.io/pypi/v/llm-agentspec)
 ![zero dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 
@@ -385,7 +385,7 @@ The demo runs without any API key. It shows a well-behaved agent that passes all
 
 ```bash
 pytest tests/ -v
-# 105 passed in 0.07s
+# 98 passed in 0.07s
 ```
 
 All tests run in mock mode. No API keys needed. No network calls.
