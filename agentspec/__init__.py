@@ -41,7 +41,7 @@ from agentspec.runtime import GuardedSession, guarded, Blocked, ApprovalRequired
 from agentspec.incremental import FastGuard, fast_guard
 from agentspec import matchers, packs
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 __all__ = [
     "AgentSession",
     "ContractSet",

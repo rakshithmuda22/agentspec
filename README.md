@@ -1,7 +1,7 @@
 ![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue)
 ![pytest](https://img.shields.io/badge/tested%20with-pytest-yellow)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
-![tests](https://img.shields.io/badge/tests-108%20passed-brightgreen)
+![tests](https://img.shields.io/badge/tests-114%20passed-brightgreen)
 ![PyPI](https://img.shields.io/pypi/v/llm-agentspec)
 ![zero dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 
@@ -210,6 +210,46 @@ spec = (ContractSet("my_agent")
     .must_not_call("delete")
     .must_call_at_most("search", n=5))
 ```
+
+---
+
+## Works with your agent: OpenAI, Anthropic, OpenTelemetry, anything
+
+Get your real tool calls in with one line — no provider SDK required (works on
+live responses OR recorded JSON fixtures, so contracts run in CI):
+
+```python
+from agentspec.adapters.openai import from_openai_response, from_openai_messages
+from agentspec.adapters.anthropic import from_anthropic_response
+from agentspec.adapters.generic import from_dicts, from_otel_spans
+
+session = from_openai_response(chat_completion)         # OpenAI / Azure / Groq / vLLM…
+session = from_anthropic_response(message)              # Anthropic
+session = from_dicts(my_logged_calls)                   # LangChain / CrewAI / homegrown
+session = from_otel_spans(recorded_spans)               # OpenInference production traces
+
+spec.check(session).assert_all_pass()
+```
+
+## Where it fits (honest map)
+
+| Layer | Tools | Checks | How |
+|-------|-------|--------|-----|
+| Output quality | DeepEval, RAGAS, LangSmith | is the *answer* good? | LLM-as-judge (non-deterministic) |
+| Content safety | NeMo/Llama/Lakera Guard | is the *content* safe? (PII, jailbreak) | classifiers (heavy) |
+| **Behavior** | **AgentSpec** | did it call the **right tools, in the right order, the right count, with gates?** | **pure deterministic, µs** |
+
+AgentSpec checks the thing the others structurally can't see: the **intermediate
+tool-call behavior**. Its verdict is a **fact, not a model's opinion** — it can't
+flatter, hallucinate a pass, or flake in CI. The 2026 best practice is *"the
+deterministic gate runs the judge"*: put AgentSpec first to catch ordering/count/
+gate failures cheaply on every run, then spend LLM-judge tokens only on what
+survives. See [`examples/why_agentspec.py`](examples/why_agentspec.py) — a refund
+agent whose answer passes a judge but whose behavior (skipped policy gate, called
+`delete_account`) AgentSpec catches deterministically.
+
+It does **not** do content safety or answer-quality grading — use it *alongside*
+those, as the behavioral floor.
 
 ---
 
