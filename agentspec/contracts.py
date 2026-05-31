@@ -123,15 +123,24 @@ def _result(name: str, ok: bool, message: str, severity: Severity) -> "ContractR
 
 @dataclass
 class ContractResult:
-    """Result of checking one contract against a session."""
+    """Result of checking one contract against a session.
+
+    Precision fields (v0.4, all optional): when a contract FAILS, it can point at
+    the EXACT offending call — its index in the trace, the args that broke it, and
+    a short fix hint — so debugging "which call violated this?" is immediate."""
     contract_name: str
     verdict: Verdict
     message: str
     severity: Severity = Severity.BLOCK
+    offending_index: Optional[int] = None   # index of the call that broke it
+    offending_args: Optional[dict] = None   # that call's args
+    fix: Optional[str] = None               # one-line remediation hint
 
     def __str__(self) -> str:
         icon = {"PASS": "✓", "FAIL": "✗", "WARN": "!"}.get(self.verdict.value, "?")
-        return f"  [{icon}] {self.contract_name}: {self.message}"
+        loc = f" @call[{self.offending_index}]" if self.offending_index is not None else ""
+        tip = f"  → fix: {self.fix}" if self.fix else ""
+        return f"  [{icon}] {self.contract_name}{loc}: {self.message}{tip}"
 
 
 @dataclass
@@ -537,6 +546,72 @@ class ContractSet:
         self._contracts.append((contract_name, check))
         return self
 
+    # ------------------------------------------------------------------
+    # Temporal operators (v0.4) — constrain WHEN things happen, not just whether.
+    # Grounded in 2026 temporal-constraint research for LLM agents.
+    # ------------------------------------------------------------------
+
+    def within_steps(self, first: str, second: str, n: int,
+                     severity: Severity = Severity.BLOCK) -> "ContractSet":
+        """If `first` happens, `second` must follow within `n` steps. Catches
+        'you searched but never summarized soon after'. Vacuous if `first` absent."""
+        contract_name = f"within_steps({first}, {second}, n={n})"
+
+        def check(session: AgentSession) -> ContractResult:
+            names = session.call_names()
+            for i, nm in enumerate(names):
+                if nm == first:
+                    window = names[i + 1: i + 1 + n]
+                    if second not in window:
+                        return ContractResult(
+                            contract_name, Verdict.FAIL,
+                            f"'{second}' did not follow '{first}' within {n} steps",
+                            severity=severity, offending_index=i,
+                            fix=f"call '{second}' within {n} steps of '{first}'")
+            return ContractResult(contract_name, Verdict.PASS,
+                                  f"every '{first}' was followed by '{second}' within {n}",
+                                  severity=severity)
+
+        self._contracts.append((contract_name, check))
+        return self
+
+    def eventually(self, tool: str, severity: Severity = Severity.WARN) -> "ContractSet":
+        """The run must EVENTUALLY call `tool` (liveness). Default WARN — it can
+        only fail a finished session, so it's advisory mid-run."""
+        contract_name = f"eventually({tool})"
+
+        def check(session: AgentSession) -> ContractResult:
+            ok = bool(session.calls(tool))
+            return _result(contract_name, ok,
+                           f"'{tool}' {'was' if ok else 'was never'} called", severity)
+
+        self._contracts.append((contract_name, check))
+        return self
+
+    def never_after(self, forbidden: str, trigger: str,
+                    severity: Severity = Severity.BLOCK) -> "ContractSet":
+        """Once `trigger` happens, `forbidden` must never happen again. (Like
+        must_not_call_after but carries severity + precise offending index.)"""
+        contract_name = f"never_after({forbidden}, {trigger})"
+
+        def check(session: AgentSession) -> ContractResult:
+            t_idx = session.index_of_first(trigger)
+            if t_idx is None:
+                return _result(contract_name, True,
+                               f"'{trigger}' never fired — vacuous", severity)
+            for i, tc in enumerate(session.tool_calls):
+                if i > t_idx and tc.name == forbidden:
+                    return ContractResult(
+                        contract_name, Verdict.FAIL,
+                        f"'{forbidden}' called after '{trigger}'", severity=severity,
+                        offending_index=i, offending_args=tc.args,
+                        fix=f"do not call '{forbidden}' once '{trigger}' has run")
+            return _result(contract_name, True,
+                           f"'{forbidden}' not called after '{trigger}'", severity)
+
+        self._contracts.append((contract_name, check))
+        return self
+
     def add(self, contract_name: str, checker) -> "ContractSet":
         """Append a custom (name, checker_fn) contract. checker_fn: (session)->ContractResult."""
         self._contracts.append((contract_name, checker))
@@ -551,9 +626,28 @@ class ContractSet:
     # Execution
     # ------------------------------------------------------------------
 
+    def on_event(self, callback) -> "ContractSet":
+        """Register a telemetry sink. `callback(event: dict)` fires once per
+        VIOLATION on each check — an OpenTelemetry-style span you can ship to your
+        observability stack (2026 guardrail best practice: every trigger is an
+        event). Returns self for chaining."""
+        self._on_event = callback
+        return self
+
     def check(self, session: AgentSession) -> ContractReport:
-        """Run all contracts against this session. Returns a full report."""
+        """Run all contracts against this session. Returns a full report. Emits a
+        telemetry event per violation if a sink was registered via on_event()."""
         results = [checker(session) for _, checker in self._contracts]
+        sink = getattr(self, "_on_event", None)
+        if sink:
+            for r in results:
+                if r.verdict == Verdict.FAIL:
+                    try:
+                        sink({"spec": self.name, "contract": r.contract_name,
+                              "severity": r.severity.value, "message": r.message,
+                              "offending_index": r.offending_index})
+                    except Exception:
+                        pass  # telemetry must never break enforcement
         return ContractReport(spec_name=self.name, results=results)
 
     def check_all(self, sessions: list[AgentSession]) -> list[ContractReport]:

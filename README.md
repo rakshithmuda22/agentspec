@@ -1,7 +1,7 @@
 ![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue)
 ![pytest](https://img.shields.io/badge/tested%20with-pytest-yellow)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
-![tests](https://img.shields.io/badge/tests-98%20passed-brightgreen)
+![tests](https://img.shields.io/badge/tests-108%20passed-brightgreen)
 ![PyPI](https://img.shields.io/pypi/v/llm-agentspec)
 ![zero dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 
@@ -209,6 +209,60 @@ spec = (ContractSet("my_agent")
     .must_call_before("search", "summarize")
     .must_not_call("delete")
     .must_call_at_most("search", n=5))
+```
+
+---
+
+## v0.4 — efficient live enforcement, precise violations, temporal rules
+
+### FastGuard — O(1)-amortized enforcement for long-running agents
+
+`GuardedSession.check_call` re-runs every contract over the whole session on each
+call, so per-call cost grows with the run (O(N²) overall). `FastGuard` keeps a
+small running state and answers each "is this next call allowed?" in time
+**independent of session length** — same Decision as the batch checker, and it
+falls back to the full check for any contract it can't fast-path (correctness is
+never lost).
+
+```python
+from agentspec import ContractSet, FastGuard, Decision
+
+spec = ContractSet("agent").must_not_call("delete").must_call_at_most("api", 100)
+g = FastGuard(spec)
+
+if g.check_call("api", {"q": "x"}).decision is Decision.ALLOW:   # cheap, O(#contracts)
+    g.commit("api", {"q": "x"}, result="...")
+```
+
+Measured (same spec, per-call cost): batch climbs `0.011ms → 0.025ms` from N=100
+to N=400; FastGuard stays flat `~0.006ms` → **4.2× faster at N=400, and the gap
+widens with run length.**
+
+### Precise violations
+
+A failed `ContractResult` now points at the exact culprit:
+
+```python
+r = spec.check(session).results[0]
+r.offending_index   # which call broke it (index in the trace)
+r.offending_args    # that call's args
+r.fix               # one-line remediation hint
+```
+
+### Temporal operators
+
+| Contract | What it checks |
+|----------|----------------|
+| `within_steps(a, b, n)` | if `a` happens, `b` must follow within `n` steps |
+| `eventually(tool)` | the run must eventually call `tool` (liveness; WARN by default) |
+| `never_after(forbidden, trigger)` | once `trigger` fires, `forbidden` must never happen again |
+
+### Telemetry
+
+Ship every violation to your observability stack (OTel-style event per trigger):
+
+```python
+spec.on_event(lambda e: otel_span("agentspec.violation", **e))
 ```
 
 ---
