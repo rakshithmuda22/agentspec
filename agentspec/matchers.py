@@ -75,7 +75,12 @@ def _norm(p: str) -> str:
 
 
 def path_under(root: str, key: str = "path") -> Matcher:
-    """True when args[key] is inside `root` (the safe case)."""
+    """True when args[key] is inside `root` (the safe case).
+
+    Paths are normalized with os.path.abspath, so `..` segments can't escape
+    the root; relative paths resolve against the current working directory.
+    Symlinks are NOT resolved (this checks the path string the agent asked
+    for, not the filesystem). A missing path counts as outside the root."""
     root_abs = _norm(root)
 
     def f(c: ToolCall) -> bool:
@@ -94,18 +99,21 @@ def path_not_under(root: str, key: str = "path") -> Matcher:
 
 
 def host_in(allowed: Iterable[str], key: str = "url") -> Matcher:
-    al = set(allowed)
+    """True when args[key] is a URL whose host is an allowed domain or a
+    subdomain of one. URLs without a scheme have no host and never match."""
+    al = {d.lower().rstrip(".") for d in allowed}
 
     def f(c: ToolCall) -> bool:
         v = _get(c, key)
         if not v:
             return False
-        host = urlparse(str(v)).hostname or ""
+        host = (urlparse(str(v)).hostname or "").rstrip(".")
         return any(host == d or host.endswith("." + d) for d in al)
     return f
 
 
 def host_not_in(allowed: Iterable[str], key: str = "url") -> Matcher:
+    """True when args[key] is NOT on the allowlist (the case you usually block)."""
     inside = host_in(allowed, key)
     return lambda c: not inside(c)
 

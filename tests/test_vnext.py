@@ -130,3 +130,45 @@ def test_backwards_compatible_existing_api():
             .must_not_call("delete"))
     ok = S(ToolCall(name="search"), ToolCall(name="summarize"))
     spec.check(ok).assert_all_pass()
+
+
+def test_spend_cap_fails_closed_on_bad_amounts():
+    spec = packs.spend_cap(max_amount=100)
+    for amount in (50, 100, "75.5"):
+        assert spec.check(S(ToolCall(name="charge", args={"amount": amount}))).overall == Verdict.PASS
+    for args in ({"amount": 101}, {"amount": "NaN"}, {"amount": float("inf")},
+                 {"amount": "lots"}, {}):
+        assert spec.check(S(ToolCall(name="charge", args=args))).overall == Verdict.FAIL, args
+
+
+def test_host_allowlist_is_case_insensitive_and_blocks_userinfo_tricks():
+    allowed = m.host_in(["API.corp.com"])
+    assert allowed(ToolCall(name="post", args={"url": "https://api.corp.com/x"}))
+    assert allowed(ToolCall(name="post", args={"url": "https://eu.API.corp.com/x"}))
+    assert not allowed(ToolCall(name="post", args={"url": "https://api.corp.com@evil.example/x"}))
+    assert not allowed(ToolCall(name="post", args={"url": "https://notapi.corp.com.evil.example"}))
+    assert not allowed(ToolCall(name="post", args={"url": "api.corp.com/no-scheme"}))
+
+
+def test_path_under_normalizes_dot_dot():
+    inside = m.path_under("/workspace")
+    assert inside(ToolCall(name="write", args={"path": "/workspace/src/app.py"}))
+    assert not inside(ToolCall(name="write", args={"path": "/workspace/../etc/passwd"}))
+    assert not inside(ToolCall(name="write", args={"path": "/workspace-evil/x"}))
+    assert not inside(ToolCall(name="write", args={}))
+
+
+def test_offending_index_points_at_the_violating_call():
+    spec = (ContractSet("p")
+            .must_not_call("delete")
+            .must_call_at_most("search", 2)
+            .requires_approval("deploy"))
+    rep = spec.check(S(ToolCall(name="search"), ToolCall(name="search"),
+                       ToolCall(name="deploy", args={"env": "prod"}),
+                       ToolCall(name="search"), ToolCall(name="delete", args={"path": "/x"})))
+    by_name = {r.contract_name: r for r in rep.results}
+    assert by_name["must_not_call(delete)"].offending_index == 4
+    assert by_name["must_not_call(delete)"].offending_args == {"path": "/x"}
+    assert by_name["must_call_at_most(search, n=2)"].offending_index == 3
+    assert by_name["requires_approval(approve, deploy)"].offending_index == 2
+    assert rep.decision == Decision.BLOCK

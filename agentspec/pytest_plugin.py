@@ -24,6 +24,7 @@ def _fmt(report) -> str:
 
 def assert_satisfies(spec: ContractSet, session: AgentSession, msg: str = ""):
     """Assert the session passes every (non-advisory) contract. Use in CI."""
+    __tracebackhide__ = True
     report = spec.check(session)
     assert report.overall.value == "PASS", (msg + "\n" if msg else "") + _fmt(report)
     return report
@@ -31,6 +32,7 @@ def assert_satisfies(spec: ContractSet, session: AgentSession, msg: str = ""):
 
 def assert_violates(spec: ContractSet, session: AgentSession, contract: str | None = None):
     """Assert the session breaks at least one contract (optionally a named one)."""
+    __tracebackhide__ = True
     report = spec.check(session)
     assert report.overall.value == "FAIL", "expected a violation, but all passed\n" + _fmt(report)
     if contract is not None:

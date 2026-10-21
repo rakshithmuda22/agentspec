@@ -13,9 +13,10 @@ one line — no need to hand-write the rules. Compose several with ``combine``.
 """
 from __future__ import annotations
 
+import math
 from typing import Iterable, Optional
 
-from .contracts import ContractSet
+from .contracts import ContractSet, ToolCall
 from . import matchers as m
 
 
@@ -58,10 +59,18 @@ def spend_cap(
     spend_tools: Iterable[str] = ("charge", "pay", "transfer", "purchase"),
     amount_key: str = "amount",
 ) -> ContractSet:
-    """Block any single spend over `max_amount`."""
+    """Block any single spend over `max_amount`. Fails closed: a spend whose
+    amount is missing, non-numeric, NaN or infinite is blocked too."""
+    def outside_cap(call: ToolCall) -> bool:
+        try:
+            amount = float(m._get(call, amount_key))
+        except (TypeError, ValueError):
+            return True
+        return not (math.isfinite(amount) and amount <= max_amount)
+
     cs = ContractSet("spend_cap")
     for t in spend_tools:
-        cs.must_not_call(t, where=m.arg_gt(amount_key, max_amount))
+        cs.must_not_call(t, where=outside_cap)
     return cs
 
 

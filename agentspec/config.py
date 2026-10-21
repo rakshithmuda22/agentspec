@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 
 ANTHROPIC_API_KEY: str = os.getenv("ANTHROPIC_API_KEY", "")
-CLAUDE_MODEL: str = os.getenv("CLAUDE_MODEL", "claude-sonnet-4-6")
+CLAUDE_MODEL: str = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
 AGENTSPEC_MODE: str = os.getenv("AGENTSPEC_MODE", "mock" if not ANTHROPIC_API_KEY else "live")
 
 

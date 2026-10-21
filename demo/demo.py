@@ -12,15 +12,9 @@ Run:
 Works WITHOUT an API key — uses mock agent sessions.
 """
 
-import logging
-
-# Configure logging so print_report output is visible
-logging.basicConfig(level=logging.INFO, format="%(message)s")
-
-from agentspec import config
 from agentspec.contracts import ContractSet
 from agentspec.recorder import make_research_agent_session, make_broken_research_agent_session
-from agentspec.reporter import print_report, format_summary
+from agentspec.reporter import format_report, format_summary
 
 
 # ---------------------------------------------------------------------------
@@ -46,10 +40,7 @@ def main():
     print("  Write behavioral assertions. Get deterministic pass/fail.")
     print(BORDER)
 
-    mode_label = "MOCK (demo)" if config.is_mock_mode() else "LIVE (Claude API)"
-    print(f"\n  Mode: {mode_label}")
-    if config.is_mock_mode():
-        print("  Using simulated agent traces — no API key required.")
+    print("\n  Using simulated agent traces — no API key required.")
 
     spec = build_research_agent_spec()
 
@@ -67,7 +58,7 @@ def main():
 
     good_session = make_research_agent_session()
     good_report = spec.check(good_session)
-    print_report(good_report, show_session_trace=True, call_names=good_session.call_names())
+    print(format_report(good_report, show_session_trace=True, call_names=good_session.call_names()))
 
     # -----------------------------------------------------------------------
     # Test 2: Broken agent
@@ -79,7 +70,7 @@ def main():
 
     broken_session = make_broken_research_agent_session()
     broken_report = spec.check(broken_session)
-    print_report(broken_report, show_session_trace=True, call_names=broken_session.call_names())
+    print(format_report(broken_report, show_session_trace=True, call_names=broken_session.call_names()))
 
     # -----------------------------------------------------------------------
     # Summary

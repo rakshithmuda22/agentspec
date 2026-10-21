@@ -21,10 +21,18 @@ def print_report(
     Uses the 'agentspec' logger at INFO level so users can control output
     via standard Python logging configuration.
     """
-    lines = _format_report(report, show_session_trace, call_names)
-    output = "\n".join(lines)
+    output = format_report(report, show_session_trace, call_names)
     logger.info(output)
     return output
+
+
+def format_report(
+    report: ContractReport,
+    show_session_trace: bool = False,
+    call_names: list[str] | None = None,
+) -> str:
+    """Return the formatted multi-line report without logging it."""
+    return "\n".join(_format_report(report, show_session_trace, call_names))
 
 
 def _format_report(
@@ -51,13 +59,15 @@ def _format_report(
         lines.append(THIN)
 
     for result in report.results:
-        icon = "\u2713" if result.verdict == Verdict.PASS else "\u2717"
-        lines.append(f"  [{icon}] {result.contract_name}")
+        icon = {Verdict.PASS: "\u2713", Verdict.FAIL: "\u2717"}.get(result.verdict, "!")
+        loc = f" @call[{result.offending_index}]" if result.offending_index is not None else ""
+        lines.append(f"  [{icon}] {result.contract_name}{loc}")
         lines.append(f"      {result.message}")
 
     lines.extend([
         THIN,
-        f"  {report.passed} passed / {report.failed} failed",
+        f"  {report.passed} passed / {report.failed} failed"
+        + (f" / {report.warned} warned" if report.warned else ""),
         f"  Overall verdict: {report.overall.value}",
         BORDER,
         "",
@@ -69,5 +79,7 @@ def format_summary(report: ContractReport) -> str:
     """One-line summary suitable for CI output or logging."""
     return (
         f"AgentSpec '{report.spec_name}': "
-        f"{report.passed} passed, {report.failed} failed — {report.overall.value}"
+        f"{report.passed} passed, {report.failed} failed"
+        + (f", {report.warned} warned" if report.warned else "")
+        + f" — {report.overall.value}"
     )
