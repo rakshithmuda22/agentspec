@@ -21,3 +21,5 @@ dist/
 htmlcov/
 .coverage
 .claude/
+build/
+.benchmarks/
