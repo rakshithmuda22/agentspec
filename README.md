@@ -77,14 +77,8 @@ Tool calls in the trace:
 
 ## Quickstart
 
-> **Release status:** PyPI currently has **0.2.0** (core contracts + Anthropic adapter).
-> This README describes `main` (**0.3.0, not yet on PyPI**): argument rules, gates,
-> severities/decisions, live guards, OpenAI/OTel adapters. Until 0.3.0 is published,
-> install from GitHub:
-
 ```bash
-pip install "git+https://github.com/rakshithmuda22/agentspec"   # main (0.3.0)
-# pip install llm-agentspec                                     # 0.2.0 from PyPI
+pip install llm-agentspec
 ```
 
 ### 1. Write contracts and check a session
