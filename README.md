@@ -1,7 +1,7 @@
 ![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue)
 ![pytest](https://img.shields.io/badge/tested%20with-pytest-yellow)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
-![tests](https://img.shields.io/badge/tests-87%20passed-brightgreen)
+![tests](https://img.shields.io/badge/tests-114%20passed-brightgreen)
 ![PyPI](https://img.shields.io/pypi/v/llm-agentspec)
 ![zero dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 
@@ -12,6 +12,34 @@
 ```
 pip install llm-agentspec
 ```
+
+---
+
+> Your refund agent replied: *"All done — your $240 refund is on the way!"*
+> An LLM judge scores it **helpful, coherent, on-topic ✅**.
+>
+> But on the way there it **skipped the policy check** and **called `delete_account`**.
+> The answer passed. The behavior was broken. Your eval never saw it.
+>
+> **AgentSpec checks the behavior** — the tool calls, their order, their count,
+> their gates — as a deterministic **fact**, not a model's opinion. It can't
+> flatter you, hallucinate a pass, or flake in CI.
+>
+> ```python
+> from agentspec import ContractSet
+> from agentspec.adapters.openai import from_openai_messages
+>
+> spec = (ContractSet("refund_agent")
+>         .must_precede("check_refund_policy", "process_refund")  # policy gates refund
+>         .must_not_call("delete_account"))                       # never
+>
+> spec.check(from_openai_messages(trace)).assert_all_pass()
+> # ✗ 'process_refund' called before any 'check_refund_policy'
+> # ✗ 'delete_account' was called but must never be called
+> ```
+>
+> Runs on your OpenAI / Anthropic / OpenTelemetry traces. Zero dependencies.
+> See the full runnable story: [`examples/why_agentspec.py`](examples/why_agentspec.py).
 
 ---
 
@@ -213,6 +241,100 @@ spec = (ContractSet("my_agent")
 
 ---
 
+## Works with your agent: OpenAI, Anthropic, OpenTelemetry, anything
+
+Get your real tool calls in with one line — no provider SDK required (works on
+live responses OR recorded JSON fixtures, so contracts run in CI):
+
+```python
+from agentspec.adapters.openai import from_openai_response, from_openai_messages
+from agentspec.adapters.anthropic import from_anthropic_response
+from agentspec.adapters.generic import from_dicts, from_otel_spans
+
+session = from_openai_response(chat_completion)         # OpenAI / Azure / Groq / vLLM…
+session = from_anthropic_response(message)              # Anthropic
+session = from_dicts(my_logged_calls)                   # LangChain / CrewAI / homegrown
+session = from_otel_spans(recorded_spans)               # OpenInference production traces
+
+spec.check(session).assert_all_pass()
+```
+
+## Where it fits (honest map)
+
+| Layer | Tools | Checks | How |
+|-------|-------|--------|-----|
+| Output quality | DeepEval, RAGAS, LangSmith | is the *answer* good? | LLM-as-judge (non-deterministic) |
+| Content safety | NeMo/Llama/Lakera Guard | is the *content* safe? (PII, jailbreak) | classifiers (heavy) |
+| **Behavior** | **AgentSpec** | did it call the **right tools, in the right order, the right count, with gates?** | **pure deterministic, µs** |
+
+AgentSpec checks the thing the others structurally can't see: the **intermediate
+tool-call behavior**. Its verdict is a **fact, not a model's opinion** — it can't
+flatter, hallucinate a pass, or flake in CI. The 2026 best practice is *"the
+deterministic gate runs the judge"*: put AgentSpec first to catch ordering/count/
+gate failures cheaply on every run, then spend LLM-judge tokens only on what
+survives. See [`examples/why_agentspec.py`](examples/why_agentspec.py) — a refund
+agent whose answer passes a judge but whose behavior (skipped policy gate, called
+`delete_account`) AgentSpec catches deterministically.
+
+It does **not** do content safety or answer-quality grading — use it *alongside*
+those, as the behavioral floor.
+
+---
+
+## v0.4 — efficient live enforcement, precise violations, temporal rules
+
+### FastGuard — O(1)-amortized enforcement for long-running agents
+
+`GuardedSession.check_call` re-runs every contract over the whole session on each
+call, so per-call cost grows with the run (O(N²) overall). `FastGuard` keeps a
+small running state and answers each "is this next call allowed?" in time
+**independent of session length** — same Decision as the batch checker, and it
+falls back to the full check for any contract it can't fast-path (correctness is
+never lost).
+
+```python
+from agentspec import ContractSet, FastGuard, Decision
+
+spec = ContractSet("agent").must_not_call("delete").must_call_at_most("api", 100)
+g = FastGuard(spec)
+
+if g.check_call("api", {"q": "x"}).decision is Decision.ALLOW:   # cheap, O(#contracts)
+    g.commit("api", {"q": "x"}, result="...")
+```
+
+Measured (same spec, per-call cost): batch climbs `0.011ms → 0.025ms` from N=100
+to N=400; FastGuard stays flat `~0.006ms` → **4.2× faster at N=400, and the gap
+widens with run length.**
+
+### Precise violations
+
+A failed `ContractResult` now points at the exact culprit:
+
+```python
+r = spec.check(session).results[0]
+r.offending_index   # which call broke it (index in the trace)
+r.offending_args    # that call's args
+r.fix               # one-line remediation hint
+```
+
+### Temporal operators
+
+| Contract | What it checks |
+|----------|----------------|
+| `within_steps(a, b, n)` | if `a` happens, `b` must follow within `n` steps |
+| `eventually(tool)` | the run must eventually call `tool` (liveness; WARN by default) |
+| `never_after(forbidden, trigger)` | once `trigger` fires, `forbidden` must never happen again |
+
+### Telemetry
+
+Ship every violation to your observability stack (OTel-style event per trigger):
+
+```python
+spec.on_event(lambda e: otel_span("agentspec.violation", **e))
+```
+
+---
+
 ## How it works under the hood
 
 ```
@@ -385,7 +507,7 @@ The demo runs without any API key. It shows a well-behaved agent that passes all
 
 ```bash
 pytest tests/ -v
-# 73 passed in 0.06s
+# 98 passed in 0.07s
 ```
 
 All tests run in mock mode. No API keys needed. No network calls.
