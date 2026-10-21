@@ -1,71 +1,80 @@
 # AgentSpec — Architecture
 
-## Core Concept
+## Core idea
 
-AgentSpec separates two things that AI engineers usually conflate:
-
-| | What it checks | Pass/fail | Example tool |
-|--|--|--|--|
-| **Quality evals** | Is the output good? | LLM-graded | DeepEval, RAGAS |
-| **Structural contracts** (AgentSpec) | Did the agent behave correctly? | Deterministic | **AgentSpec** |
-
-Quality evals tell you if the *answer* was good. Structural contracts tell you if the *process* was correct. You need both.
+An agent run is an ordered list of tool calls. AgentSpec checks rules about that
+list — which tools, in what order, how many times, with which arguments, behind
+which approvals — and returns a deterministic verdict. No model is involved in
+checking, so the same trace always gets the same answer.
 
 ```
-Agent run
+trace (Anthropic / OpenAI / OTel spans / dicts)
+    │  agentspec.adapters
+    ▼
+AgentSession  (ordered list of ToolCall: name, args, result, timestamp)
     │
     ▼
-AgentSession (ordered list of ToolCalls)
+ContractSet.check(session)        ← each contract is a function session -> ContractResult
     │
-    ▼
-ContractSet.check(session)
-    │ runs each contract checker function
     ▼
 ContractReport
-    │
-    ├── N passed
-    ├── M failed
-    ├── Overall: PASS or FAIL
-    └── report.assert_all_pass()  → raises AssertionError in pytest
+    ├── per-contract verdict (PASS / FAIL / WARN), offending call index + args
+    ├── overall: PASS / FAIL
+    ├── decision: allow / block / require_approval   (from contract severities)
+    └── assert_all_pass()  → AssertionError in pytest
 ```
 
-## Key Design Decisions
+## Design decisions
 
-### 1. Pure Python, no platform dependency
-Each contract is a function `(AgentSession) -> ContractResult`. No LLM calls. No external services.
-This means: contracts run in CI in milliseconds, offline, with no API rate limits.
+### 1. Contracts are Python method calls, not YAML
+`spec.must_call_before("search", "summarize")` reads like the rule it encodes,
+gets IDE completion, and can be computed (`n=budget // cost_per_call`).
 
-### 2. Contracts as composable method calls, not YAML
-```python
-spec.must_call("search")
-spec.must_call_before("search", "summarize")
-spec.must_not_call("delete_file")
-```
-This is more readable than YAML and more debuggable than a DSL.
-Engineers already know Python. They don't need to learn another config format.
+### 2. Zero runtime dependencies
+Only the standard library (dataclasses, enum, typing, logging, urllib.parse).
+Adapters accept SDK objects *or* plain dicts, so they never import a provider
+SDK and run against JSON fixtures in CI.
 
-### 3. AgentSession is framework-agnostic
-`AgentSession` is just a list of `ToolCall` objects. You can build it from:
-- Anthropic tool_use blocks (live mode, see `agentspec/recorder.py`)
-- LangSmith traces (convert the trace to ToolCall objects)
-- OpenTelemetry spans (extract tool names from span attributes)
-- Manually in tests (the most common case in CI)
+### 3. Severity → decision
+Each contract has a severity: BLOCK and APPROVAL violations are hard FAILs,
+WARN and AUDIT violations are reported as WARN and never fail a run. The report
+folds them into one decision: any BLOCK → `block`, else any APPROVAL →
+`require_approval`, else `allow`. That one value is what a live guard acts on.
 
-The recorder in `agentspec/recorder.py` handles the Anthropic API case.
-For other frameworks, you write a thin adapter that populates `AgentSession`.
+### 4. Gates pass vacuously
+`must_call_before(a, b)` requires both calls. Approval-style rules need the
+opposite: "if `deploy` happens, an `approve` must come first; if it never
+happens, fine". `must_precede` / `requires_approval` implement that, and
+`correlate="path"` ties each approval to one target, so approving `/a` does not
+unlock `/b`.
 
-### 4. report.assert_all_pass() bridges AgentSpec to pytest
-This one method means AgentSpec drops into any existing pytest suite with zero friction:
-```python
-def test_my_agent():
-    session = run_my_agent("task")
-    spec.check(session).assert_all_pass()
-```
+### 5. Two live guards with identical results
+- `GuardedSession` appends the candidate call and re-runs `ContractSet.check`.
+  Simple and obviously correct, but O(N) per call.
+- `FastGuard` builds a small state machine per contract from the structured
+  description every built-in contract records (`checker.spec`): match counts,
+  first offending index, gate state, a sorted window of timestamps. A check reads
+  that state plus the candidate; a commit updates it. Cost per check does not
+  depend on session length (window rate limits use a binary search over the
+  current window).
 
-## What This Is NOT
+  Contracts without an incremental version (and custom `add()` checkers) are
+  run on the real session, so results never diverge. Equivalence is enforced by
+  a randomized differential test (`tests/test_incremental.py`): 400 random specs
+  (where= predicates, correlated approvals, severities, rolling windows,
+  out-of-order and missing timestamps), checked call by call against the batch
+  checker for verdict, severity, message and offending index.
 
-- Not a quality eval framework (use DeepEval/RAGAS for that)
-- Not an observability platform (use Langfuse/Datadog for that)
-- Not a simulation/sandbox (the agent needs to actually run)
+### 6. pytest integration
+`report.assert_all_pass()` raises an AssertionError listing each failed contract
+and the offending call index, so a contract suite is an ordinary pytest test.
+The package also registers a pytest plugin (`contract_spec`, `agent_session`,
+`assert_contracts` fixtures) via the `pytest11` entry point.
 
-AgentSpec sits in the gap: after the agent runs, before you ship.
+## What this is not
+
+- Not an answer-quality grader (use DeepEval / RAGAS / an LLM judge for that).
+- Not a content-safety classifier (PII, jailbreaks): it sees tool names and
+  arguments, not meaning.
+- Not a sandbox. A live guard decides whether a call *should* run; your code
+  still has to honor the decision.

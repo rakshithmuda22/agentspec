@@ -1,580 +1,353 @@
-![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue)
-![pytest](https://img.shields.io/badge/tested%20with-pytest-yellow)
-![License: MIT](https://img.shields.io/badge/license-MIT-green)
-![tests](https://img.shields.io/badge/tests-114%20passed-brightgreen)
-![PyPI](https://img.shields.io/pypi/v/llm-agentspec)
-![zero dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
-
 # AgentSpec
 
-**Behavioral contracts for LLM agents. Like pytest, but for agent behavior.**
+[![CI](https://github.com/rakshithmuda22/agentspec/actions/workflows/ci.yml/badge.svg)](https://github.com/rakshithmuda22/agentspec/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/llm-agentspec)](https://pypi.org/project/llm-agentspec/)
+![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
+
+**pytest-style contracts for what an LLM agent *does*: which tools it calls, in what order, how often, with which arguments, and behind which approvals. Checked deterministically, offline, with zero dependencies.**
+
+```python
+spec = (ContractSet("refund_agent")
+        .must_precede("check_refund_policy", "process_refund")   # policy gates the refund
+        .must_not_call("delete_account")                          # never
+        .must_call_at_most("web_search", n=5))                    # cost cap
+
+spec.check(session).assert_all_pass()       # in CI, on a recorded trace
+FastGuard(spec).enforce("delete_account")   # or live, before the tool runs -> raises Blocked
+```
+
+## The problem
+
+Most agent evals grade the final answer. But agents do their damage in the steps:
+a refund issued without the policy check, a `delete_account` the model decided was
+"cleanup", 47 paid searches for one question. The final answer can look perfect while
+the trajectory is wrong, and an LLM judge that only sees the answer can't tell.
+
+These are rules, not opinions, so they should be checked like unit tests: same trace,
+same verdict, every time, without paying for a model call. That's what AgentSpec does.
+
+## What it does
+
+- **Contracts on tool calls** — `must_call`, `must_not_call`, `must_call_before`,
+  `must_call_at_most` / `at_least` / `exactly`, `must_call_in_sequence`,
+  `within_steps`, `never_after`, `eventually`, `must_call_with_arg`.
+- **Argument-aware rules** — `where=` predicates: `path_not_under("/workspace")`,
+  `host_not_in([...])`, `arg_gt("amount", 500)`, regex, combinators.
+- **Approval gates** — `requires_approval("deploy", correlate="env")`: an approval for
+  `prod` does not unlock `staging`.
+- **Severities and a decision** — each rule is BLOCK / APPROVAL / WARN / AUDIT; a report
+  rolls up to `allow`, `block` or `require_approval`, and points at the offending call.
+- **Live enforcement** — check a call *before* it runs. `FastGuard` keeps incremental
+  state, so a check costs the same at call 10 and call 10,000.
+- **Trace adapters** — Anthropic Messages, OpenAI Chat Completions + Responses,
+  OpenTelemetry GenAI / OpenInference spans, or plain dicts. No provider SDK needed.
+- **pytest native** — `assert_all_pass()`, plus fixtures registered as a pytest plugin.
+
+## A real example
+
+[`examples/why_agentspec.py`](examples/why_agentspec.py) is a refund agent in OpenAI
+tool-calling format. Its final answer is polite and plausible; its steps are not.
+Actual output:
 
 ```
-pip install llm-agentspec
+Final answer the customer saw:
+  All done! I've processed your $240 refund for order 5582. It will appear in 3-5 business days. Sorry about the broken item!
+
+Tool calls in the trace:
+  lookup_order -> process_refund -> delete_account
+
+[1] Audit of the finished trace
+
+  AgentSpec Report — 'refund_agent'
+  --------------------------------------------------
+  [✓] must_call(lookup_order): 'lookup_order' was called
+  [✗] must_precede(check_refund_policy, process_refund) @call[1]: 'process_refund' was called before any 'check_refund_policy'  → fix: call 'check_refund_policy' before 'process_refund'
+  [✗] must_not_call(delete_account) @call[2]: 'delete_account' was called 1 time(s) but must never be called  → fix: remove the 'delete_account' call or take the tool away from the agent
+  [✓] must_not_call(process_refund) [conditional]: no 'process_refund' call matched the condition
+  --------------------------------------------------
+  2 passed, 2 failed, 0 warned
+  Overall: FAIL  ·  Decision: block
+
+[2] Same calls through a live guard, checked BEFORE each one runs
+  lookup_order     {'order_id': '5582'} -> allow
+  process_refund   {'order_id': '5582', 'amount': 240} -> block
+  delete_account   {'order_id': '5582'} -> block
 ```
 
----
+## Quickstart
 
-> Your refund agent replied: *"All done — your $240 refund is on the way!"*
-> An LLM judge scores it **helpful, coherent, on-topic ✅**.
->
-> But on the way there it **skipped the policy check** and **called `delete_account`**.
-> The answer passed. The behavior was broken. Your eval never saw it.
->
-> **AgentSpec checks the behavior** — the tool calls, their order, their count,
-> their gates — as a deterministic **fact**, not a model's opinion. It can't
-> flatter you, hallucinate a pass, or flake in CI.
->
-> ```python
-> from agentspec import ContractSet
-> from agentspec.adapters.openai import from_openai_messages
->
-> spec = (ContractSet("refund_agent")
->         .must_precede("check_refund_policy", "process_refund")  # policy gates refund
->         .must_not_call("delete_account"))                       # never
->
-> spec.check(from_openai_messages(trace)).assert_all_pass()
-> # ✗ 'process_refund' called before any 'check_refund_policy'
-> # ✗ 'delete_account' was called but must never be called
-> ```
->
-> Runs on your OpenAI / Anthropic / OpenTelemetry traces. Zero dependencies.
-> See the full runnable story: [`examples/why_agentspec.py`](examples/why_agentspec.py).
-
----
-
-## What is this?
-
-If you're building AI agents that call tools (search the web, read files, query databases, send emails), you need a way to make sure the agent is doing the right things in the right order.
-
-AgentSpec lets you write simple rules like:
-
-- "The agent must search before it summarizes"
-- "The agent must never call the delete function"
-- "The agent can search at most 3 times (to control costs)"
-
-And then it checks whether your agent actually followed those rules. If it didn't, you get a clear pass/fail result that works in your test suite.
-
-No AI needed to run the checks. No API keys. No cloud platform. Just pure Python that runs in microseconds.
-
----
-
-## Why does this exist?
-
-I kept seeing the same problem in AI engineering communities in 2026:
-
-> "My agent summarized before it even searched. The output looked fine, but the process was completely wrong."
-
-> "We added a tool that can delete user data. How do I make sure the agent never calls it?"
-
-> "We're paying $0.03 per search call. The agent searched 47 times on one query. We need a hard limit."
-
-Tools like DeepEval and RAGAS can tell you if the agent's **output** is good (not hallucinated, relevant, coherent). But they can't tell you if the agent **behaved correctly** -- did it call the right tools, in the right order, the right number of times?
-
-That's what AgentSpec does. It checks the **behavior**, not the output.
-
-Anthropic's own engineering blog ["Demystifying evals for AI agents"](https://www.anthropic.com/engineering/demystifying-evals-for-ai-agents) makes this exact point: you need to verify that agents followed the right process, not just that they produced a plausible answer.
-
----
-
-## Quick start
-
-### 1. Install
+> **Release status:** PyPI currently has **0.2.0** (core contracts + Anthropic adapter).
+> This README describes `main` (**0.3.0, not yet on PyPI**): argument rules, gates,
+> severities/decisions, live guards, OpenAI/OTel adapters. Until 0.3.0 is published,
+> install from GitHub:
 
 ```bash
-pip install llm-agentspec
+pip install "git+https://github.com/rakshithmuda22/agentspec"   # main (0.3.0)
+# pip install llm-agentspec                                     # 0.2.0 from PyPI
 ```
 
-That's it. Zero dependencies. Takes about 1 second.
-
-### 2. Write your first contract
+### 1. Write contracts and check a session
 
 ```python
 from agentspec import ContractSet, AgentSession, ToolCall
 
-# Say you have a research agent that should:
-# 1. Search the web first
-# 2. Then summarize what it found
-# 3. Never delete any files
-# 4. Not search more than 5 times (cost control)
+spec = (ContractSet("research_agent")
+        .must_call("search")                         # did the research
+        .must_call_before("search", "summarize")     # ...before summarizing
+        .must_not_call("delete_file")                # never deletes files
+        .must_call_at_most("search", n=3))           # cost cap
 
-spec = ContractSet("research_agent")
-spec.must_call("search")                          # Must search at least once
-spec.must_call_before("search", "summarize")      # Search BEFORE summarizing
-spec.must_not_call("delete_file")                 # Never call this
-spec.must_call_at_most("search", n=5)             # Cost control
-```
-
-### 3. Check your agent's behavior
-
-```python
-# After your agent runs, you have a record of what tools it called.
-# Wrap that in an AgentSession:
-
+# What your agent actually did (normally built by an adapter, see below)
 session = AgentSession(tool_calls=[
-    ToolCall(name="search", args={"query": "latest AI research"}),
-    ToolCall(name="search", args={"query": "transformer architectures"}),
-    ToolCall(name="summarize", args={"format": "bullets"}),
+    ToolCall(name="search", args={"query": "agent testing"}),
+    ToolCall(name="summarize"),
+    ToolCall(name="delete_file", args={"path": "/tmp/cache"}),
 ])
 
-# Check all contracts at once
 report = spec.check(session)
 print(report)
+print(report.decision.value)
 ```
 
-Output:
 ```
-  AgentSpec — Contract Report
-  Spec: 'research_agent'
+  AgentSpec Report — 'research_agent'
   --------------------------------------------------
   [✓] must_call(search): 'search' was called
-  [✓] must_call_before(search, summarize): 'search' (step 0) correctly precedes 'summarize' (step 2)
-  [✓] must_not_call(delete_file): 'delete_file' was correctly not called
-  [✓] must_call_at_most(search, n=5): 'search' called 2 time(s) (limit: 5)
+  [✓] must_call_before(search, summarize): 'search' (step 0) correctly precedes 'summarize' (step 1)
+  [✗] must_not_call(delete_file) @call[2]: 'delete_file' was called 1 time(s) but must never be called  → fix: remove the 'delete_file' call or take the tool away from the agent
+  [✓] must_call_at_most(search, n=3): 'search' called 1 time(s) (limit: 3)
   --------------------------------------------------
-  4 passed, 0 failed
-  Overall: PASS
+  3 passed, 1 failed, 0 warned
+  Overall: FAIL  ·  Decision: block
+
+block
 ```
 
-### 4. Use it in pytest
+### 2. Put it in your pytest suite
 
 ```python
 # test_my_agent.py
+from agentspec import ContractSet, AgentSession, ToolCall
 
-def test_research_agent_follows_rules():
-    spec = ContractSet("research_agent")
-    spec.must_call("search")
-    spec.must_call_before("search", "summarize")
-    spec.must_not_call("delete_file")
+SPEC = (ContractSet("research_agent")
+        .must_call("search")
+        .must_call_before("search", "summarize")
+        .must_not_call("delete_file"))
 
-    session = run_my_agent("Summarize recent AI news")  # your agent function
-    
-    report = spec.check(session)
-    report.assert_all_pass()  # raises AssertionError if anything failed
+
+def run_my_agent(task: str) -> AgentSession:
+    # stand-in for your agent: return the tool calls it made
+    return AgentSession(tool_calls=[ToolCall(name="summarize"),
+                                    ToolCall(name="delete_file")])
+
+
+def test_research_agent_follows_the_rules():
+    SPEC.check(run_my_agent("Summarize recent AI news")).assert_all_pass()
 ```
 
-Run it:
-```bash
-pytest test_my_agent.py -v
+```
+$ pytest test_my_agent.py -q
+    def test_research_agent_follows_the_rules():
+>       SPEC.check(run_my_agent("Summarize recent AI news")).assert_all_pass()
+E       AssertionError: AgentSpec 'research_agent' failed 3 contract(s):
+E         - must_call(search): 'search' was never called (calls made: ['summarize', 'delete_file'])
+E         - must_call_before(search, summarize): 'search' was never called (required before 'summarize')
+E         - must_not_call(delete_file) @call[1]: 'delete_file' was called 1 time(s) but must never be called
+
+test_my_agent.py:17: AssertionError
+FAILED test_my_agent.py::test_research_agent_follows_the_rules - AssertionErr...
+1 failed in 0.01s
 ```
 
-If the agent misbehaves, you get a clear error:
-```
-AssertionError: AgentSpec 'research_agent' failed 2 contract(s):
-  - 'search' was never called
-  - 'delete_file' was called 1 time(s) but must never be called
-```
-
----
-
-## Real-world examples
-
-### Example 1: Customer support agent
-
-A company builds a support agent that handles refund requests. The agent has access to `lookup_order`, `check_refund_policy`, `process_refund`, `respond_to_customer`, and `delete_account`.
+### 3. Enforce rules live, before a tool runs
 
 ```python
-spec = ContractSet("support_agent")
-spec.must_call("lookup_order")                                    # Always check the order first
-spec.must_call("check_refund_policy")                             # Always check policy
-spec.must_call_before("check_refund_policy", "process_refund")    # Policy check BEFORE processing
-spec.must_call_before("lookup_order", "respond_to_customer")      # Look up order BEFORE responding
-spec.must_not_call("delete_account")                              # Never delete accounts
-spec.must_call_at_most("respond_to_customer", n=1)                # Only respond once
+from agentspec import ContractSet, FastGuard, matchers as m
+
+spec = (ContractSet("coding_agent")
+        .must_not_call("write_file", where=m.path_not_under("/workspace"))
+        .must_call_at_most("web_search", n=20, per_seconds=60)
+        .requires_approval("run_shell", correlate="cmd"))
+
+guard = FastGuard(spec)
+
+def check(name, args):
+    print(f"{name}({args}) -> {guard.check_call(name, args).decision.value}")
+
+check("write_file", {"path": "/workspace/app.py"})
+check("write_file", {"path": "/workspace/../etc/passwd"})
+check("run_shell", {"cmd": "pytest"})
+guard.approve(cmd="pytest")                 # a human said yes to *this* command
+check("run_shell", {"cmd": "pytest"})
+check("run_shell", {"cmd": "rm -rf /"})     # the approval doesn't carry over
 ```
 
-Why this matters: Without these contracts, the agent might approve a $10,000 refund without checking the policy, or accidentally call `delete_account` because the LLM hallucinated.
-
-### Example 2: Code review agent
-
-An engineering team builds an agent that reviews pull requests.
-
-```python
-spec = ContractSet("code_review_agent")
-spec.must_call("fetch_diff")                                  # Must actually read the code
-spec.must_call_before("fetch_diff", "post_review")            # Read code BEFORE reviewing
-spec.must_not_call("merge_pr")                                # Review agent should NEVER merge
-spec.must_call_at_most("call_llm", n=10)                      # Budget: max 10 LLM calls per PR
-spec.must_call_in_sequence("fetch_diff", "analyze", "post_review")
+```
+write_file({'path': '/workspace/app.py'}) -> allow
+write_file({'path': '/workspace/../etc/passwd'}) -> block
+run_shell({'cmd': 'pytest'}) -> require_approval
+run_shell({'cmd': 'pytest'}) -> allow
+run_shell({'cmd': 'rm -rf /'}) -> require_approval
 ```
 
-### Example 3: Cost control
+In your tool dispatcher: `guard.enforce(name, args)` (raises `Blocked` or
+`ApprovalRequired`), run the tool, then `guard.commit(name, args, result=...)`.
 
-Your agent calls an expensive API at $0.03 per call. You need a hard limit.
+## Getting your agent's trace in
 
-```python
-spec = ContractSet("my_agent")
-spec.must_call_at_most("expensive_api", n=3)   # Max $0.09 per run
-
-session = run_my_agent(user_query)
-report = spec.check(session)
-
-if report.overall.value == "FAIL":
-    alert_engineering_team(report)
-```
-
----
-
-## All available contracts
-
-| Contract | What it checks | Example |
-|----------|---------------|---------|
-| `must_call(tool)` | Tool was called at least once | `spec.must_call("search")` |
-| `must_not_call(tool)` | Tool was never called | `spec.must_not_call("delete_file")` |
-| `must_call_before(a, b)` | Tool `a` was called before tool `b` | `spec.must_call_before("search", "summarize")` |
-| `must_call_at_most(tool, n)` | Tool was called no more than n times | `spec.must_call_at_most("search", n=5)` |
-| `must_call_at_least(tool, n)` | Tool was called at least n times | `spec.must_call_at_least("search", n=2)` |
-| `must_not_call_after(tool, trigger)` | After `trigger` is called, `tool` is never called again | `spec.must_not_call_after("search", "write_report")` |
-| `must_call_in_sequence(*tools)` | All tools appear in this exact order | `spec.must_call_in_sequence("search", "analyze", "report")` |
-| `must_call_exactly(tool, n)` | Tool was called exactly n times | `spec.must_call_exactly("search", n=2)` |
-| `must_call_with_arg(tool, key, val)` | At least one call includes `key=val` in args | `spec.must_call_with_arg("search", "source", "verified")` |
-
-All contracts can be chained:
+Adapters work on live SDK objects *or* plain JSON you saved, so the same contracts
+run in CI against fixtures with no API key:
 
 ```python
-spec = (ContractSet("my_agent")
-    .must_call("search")
-    .must_call_before("search", "summarize")
-    .must_not_call("delete")
-    .must_call_at_most("search", n=5))
-```
+from agentspec.adapters import (
+    from_anthropic_messages,   # Anthropic Messages: tool_use, server_tool_use, mcp_tool_use blocks
+    from_openai_messages,      # OpenAI Chat Completions tool_calls, Responses API function_call items
+    from_otel_spans,           # OTel GenAI execute_tool spans, OpenInference TOOL spans
+    from_dicts,                # anything else: [{"name": ..., "args": {...}}, ...]
+)
 
----
-
-## Works with your agent: OpenAI, Anthropic, OpenTelemetry, anything
-
-Get your real tool calls in with one line — no provider SDK required (works on
-live responses OR recorded JSON fixtures, so contracts run in CI):
-
-```python
-from agentspec.adapters.openai import from_openai_response, from_openai_messages
-from agentspec.adapters.anthropic import from_anthropic_response
-from agentspec.adapters.generic import from_dicts, from_otel_spans
-
-session = from_openai_response(chat_completion)         # OpenAI / Azure / Groq / vLLM…
-session = from_anthropic_response(message)              # Anthropic
-session = from_dicts(my_logged_calls)                   # LangChain / CrewAI / homegrown
-session = from_otel_spans(recorded_spans)               # OpenInference production traces
-
+session = from_anthropic_messages(messages)   # the list you send back to messages.create
 spec.check(session).assert_all_pass()
 ```
 
-## Where it fits (honest map)
+[`examples/case_study_research_agent/`](examples/case_study_research_agent/) runs six
+contracts over two Anthropic-format conversations: a good run passes, a runaway run
+(five searches, then `delete_file`) fails with the offending call indexes.
 
-| Layer | Tools | Checks | How |
-|-------|-------|--------|-----|
-| Output quality | DeepEval, RAGAS, LangSmith | is the *answer* good? | LLM-as-judge (non-deterministic) |
-| Content safety | NeMo/Llama/Lakera Guard | is the *content* safe? (PII, jailbreak) | classifiers (heavy) |
-| **Behavior** | **AgentSpec** | did it call the **right tools, in the right order, the right count, with gates?** | **pure deterministic, µs** |
+## Contract reference
 
-AgentSpec checks the thing the others structurally can't see: the **intermediate
-tool-call behavior**. Its verdict is a **fact, not a model's opinion** — it can't
-flatter, hallucinate a pass, or flake in CI. The 2026 best practice is *"the
-deterministic gate runs the judge"*: put AgentSpec first to catch ordering/count/
-gate failures cheaply on every run, then spend LLM-judge tokens only on what
-survives. See [`examples/why_agentspec.py`](examples/why_agentspec.py) — a refund
-agent whose answer passes a judge but whose behavior (skipped policy gate, called
-`delete_account`) AgentSpec catches deterministically.
+| Contract | Passes when | Notes |
+|---|---|---|
+| `must_call(tool, where=)` | `tool` is called at least once | liveness |
+| `must_not_call(tool, where=)` | `tool` is never called (or never with matching args) | |
+| `must_call_before(a, b)` | both are called and the first `a` precedes the first `b` | first-occurrence |
+| `must_precede(a, b, correlate=, where_second=)` | every `b` has an earlier `a` | vacuous if no `b` |
+| `requires_approval(action, by="approve", correlate=)` | every `action` has an earlier approval | decides `require_approval` |
+| `must_call_at_most(tool, n, where=, per_seconds=)` | ≤ n calls overall, or in any rolling window | |
+| `must_call_at_least(tool, n)` / `must_call_exactly(tool, n)` | count ≥ n / == n | |
+| `must_call_in_sequence(*tools)` | first occurrences appear in this order | |
+| `must_not_call_after(tool, trigger)` / `never_after(...)` | `tool` never runs after `trigger` | |
+| `within_steps(a, b, n)` | every `a` is followed by a `b` within n calls | |
+| `eventually(tool)` | `tool` is called at some point | WARN by default |
+| `must_call_with_arg(tool, key, value)` | some call has `args[key] == value` | |
 
-It does **not** do content safety or answer-quality grading — use it *alongside*
-those, as the behavioral floor.
+`severity=` is accepted by `must_call`, `must_not_call`, `must_precede`,
+`must_call_at_most`, `never_after`, `within_steps` and `eventually`; `requires_approval`
+always uses APPROVAL and the rest are BLOCK. Ready-made packs:
+`packs.filesystem_safety`, `no_exfiltration`, `spend_cap` (fails closed on missing or
+non-numeric amounts), `rate_limit`, `approval_gated`, combined with `packs.combine`.
 
----
+## How it works
 
-## v0.4 — efficient live enforcement, precise violations, temporal rules
-
-### FastGuard — O(1)-amortized enforcement for long-running agents
-
-`GuardedSession.check_call` re-runs every contract over the whole session on each
-call, so per-call cost grows with the run (O(N²) overall). `FastGuard` keeps a
-small running state and answers each "is this next call allowed?" in time
-**independent of session length** — same Decision as the batch checker, and it
-falls back to the full check for any contract it can't fast-path (correctness is
-never lost).
-
-```python
-from agentspec import ContractSet, FastGuard, Decision
-
-spec = ContractSet("agent").must_not_call("delete").must_call_at_most("api", 100)
-g = FastGuard(spec)
-
-if g.check_call("api", {"q": "x"}).decision is Decision.ALLOW:   # cheap, O(#contracts)
-    g.commit("api", {"q": "x"}, result="...")
+```mermaid
+flowchart LR
+    T["Trace<br/>Anthropic / OpenAI / OTel / dicts"] -->|adapters| S["AgentSession<br/>ordered ToolCalls"]
+    S --> C["ContractSet.check"]
+    C --> R["ContractReport<br/>verdicts, offending call,<br/>decision"]
+    R -->|assert_all_pass| P["pytest / CI"]
+    A["Agent proposes a call"] --> G["FastGuard.check_call"]
+    G -->|allow| X["run tool, commit"]
+    G -->|block / require_approval| H["refuse or ask a human"]
 ```
 
-Measured (same spec, per-call cost): batch climbs `0.011ms → 0.025ms` from N=100
-to N=400; FastGuard stays flat `~0.006ms` → **4.2× faster at N=400, and the gap
-widens with run length.**
-
-### Precise violations
-
-A failed `ContractResult` now points at the exact culprit:
-
-```python
-r = spec.check(session).results[0]
-r.offending_index   # which call broke it (index in the trace)
-r.offending_args    # that call's args
-r.fix               # one-line remediation hint
-```
-
-### Temporal operators
-
-| Contract | What it checks |
-|----------|----------------|
-| `within_steps(a, b, n)` | if `a` happens, `b` must follow within `n` steps |
-| `eventually(tool)` | the run must eventually call `tool` (liveness; WARN by default) |
-| `never_after(forbidden, trigger)` | once `trigger` fires, `forbidden` must never happen again |
-
-### Telemetry
-
-Ship every violation to your observability stack (OTel-style event per trigger):
-
-```python
-spec.on_event(lambda e: otel_span("agentspec.violation", **e))
-```
-
----
-
-## How it works under the hood
-
-```
-Your agent runs
-    |
-    v
-Tool calls are recorded as a list of ToolCall objects
-    |
-    v
-You wrap them in an AgentSession
-    |
-    v
-ContractSet.check(session) runs every contract against the session
-    (pure Python -- no LLM calls, no network, no API keys)
-    |
-    v
-Returns a ContractReport with pass/fail for each contract
-    |
-    v
-report.assert_all_pass() -- use this in pytest
-```
-
-The key thing: **every check is deterministic.** If the tool was called, it was called. There's no LLM judging anything, no probability scores, no flakiness. Your CI pipeline gets a reliable green/red signal.
-
----
-
-## How is this different from DeepEval, LangSmith, etc?
-
-Honest comparison. I'm not going to pretend AgentSpec replaces these tools. They do different things.
-
-| | AgentSpec | DeepEval | LangSmith | Promptfoo |
-|---|---|---|---|---|
-| **What it does** | Checks agent behavior (tool calls) | Checks output quality (hallucination, relevancy) | Traces + evaluates agent runs | General LLM evaluation |
-| **Needs an LLM to run?** | No, never | Yes (LLM-as-judge) | Sometimes | Yes |
-| **Needs an API key?** | No | Yes | Yes | Yes |
-| **Speed** | 9 microseconds | ~100+ milliseconds | ~200+ milliseconds | ~500+ milliseconds |
-| **Dependencies** | Zero | 26+ packages | Platform | Node.js + many |
-| **Install size** | 15 KB | ~50+ MB | Platform | Heavy |
-| **Works offline** | Yes | No | No | No |
-| **Can score output quality** | No | Yes | Yes | Yes |
-| **Has dashboards** | No | Yes | Yes | Yes |
-
-**When to use AgentSpec:** You want fast, deterministic pass/fail checks on what tools your agent called. You want this in CI. You don't want to pay for LLM calls just to run tests.
-
-**When to use DeepEval:** You want to know if the agent's output is good (not hallucinated, relevant, coherent). You want a cloud dashboard.
-
-**Use both together.** AgentSpec checks "did the agent do the right thing?" DeepEval checks "was the output good?" Both questions matter.
-
----
+Each contract is a pure function from a session to a result; there is no model in the
+loop. `GuardedSession` re-runs that function over the whole session for each new call
+(O(N) per call). `FastGuard` instead keeps a small state machine per contract (counts,
+first offending index, gate state, a window of timestamps) and answers from that state.
+A randomized differential test checks that the two agree, call by call, on verdict,
+severity, message and offending index across 400 random specs. More detail in
+[`docs/architecture.md`](docs/architecture.md).
 
 ## Performance
 
-These aren't made-up numbers. Measured with [pytest-benchmark](https://github.com/ionelmc/pytest-benchmark), the industry standard for Python benchmarking. Auto-calibrated with 43,000 to 132,000 iterations per test.
+Apple M5 Pro, Python 3.11. Commands are in the repo; numbers will differ on your machine.
 
-| Session size | Median time | Operations per second |
-|-------------|------------|----------------------|
-| 5 tool calls | 3.38 us | 293,275 |
-| 10 tool calls | 3.67 us | 270,259 |
-| 25 tool calls | 4.54 us | 215,730 |
-| 50 tool calls | 6.04 us | 162,579 |
-| 100 tool calls | 9.04 us | 108,958 |
+Batch checking, 7 contracts (`pytest benchmarks/test_benchmark.py --benchmark-only`):
 
-That's **microseconds**, not milliseconds. 7 contracts checked on a 100-call session in 9 microseconds.
+| Session size | Median per check |
+|---|---|
+| 5 calls | 3.9 µs |
+| 25 calls | 5.5 µs |
+| 100 calls | 10.9 µs |
 
-### Stress tested
+Live checks, 5 safety contracts (`python benchmarks/bench_live_guard.py`):
 
-| Test | Result |
-|------|--------|
-| 100,000 sessions in a row | 0.34 seconds (296K ops/sec) |
-| 5,000 tool calls in one session | 303 microseconds |
-| 100 contracts on one session | 179 microseconds |
-| 20 threads running simultaneously | 185K ops/sec, zero errors |
-| 10,000 create-and-discard cycles | No memory leaks |
+| Calls already in session | GuardedSession | FastGuard |
+|---|---|---|
+| 10 | 6.7 µs | 2.7 µs |
+| 100 | 31.5 µs | 2.7 µs |
+| 1,000 | 284.5 µs | 2.7 µs |
+| 10,000 | 3,408.8 µs | 2.8 µs |
 
-Run the benchmarks yourself:
-```bash
-pip install pytest-benchmark
-pytest benchmarks/test_benchmark.py --benchmark-only
-pytest benchmarks/test_stress.py -v -s
-```
+The full quickstart script above (interpreter start, import, check, print) takes about
+35 ms wall-clock.
 
----
+## How it compares
 
-## Building an AgentSession from your agent framework
+DeepEval's `ToolCorrectnessMetric` and RAGAS's `ToolCallAccuracy` also score tool calls
+without an LLM: they compare a run against a **reference list** of expected calls
+(optionally ordered, optionally with arguments). That works well when there is one
+right trajectory.
 
-AgentSpec doesn't care which framework you use. You just need to convert your agent's tool calls into a list of `ToolCall` objects.
+AgentSpec checks **rules** that every acceptable run must satisfy, so it needs no golden
+trajectory and can say things a reference list can't: "never call X", "at most 20
+searches a minute", "every `deploy` needs an approval for that environment", "no writes
+outside `/workspace`". It can also enforce those rules before a call executes. It does
+not judge whether the answer is good; pair it with an output evaluator for that.
 
-### From Anthropic Claude API (tool_use)
-
-Use the built-in adapter — no manual block iteration:
-
-```python
-from anthropic import Anthropic
-from agentspec import ContractSet
-from agentspec.adapters.anthropic import from_anthropic_response
-
-client = Anthropic()
-resp = client.messages.create(
-    model="claude-sonnet-4-5",
-    max_tokens=1024,
-    tools=[...],
-    messages=[{"role": "user", "content": "find docs about X"}],
-)
-
-session = from_anthropic_response(resp)
-
-spec = (ContractSet("docs_agent")
-    .must_call("search")
-    .must_not_call("delete_file")
-    .must_call_at_most("search", n=3))
-
-spec.check(session).assert_all_pass()
-```
-
-For multi-turn tool-use loops, use `from_anthropic_messages(messages)` to
-capture every tool call across every assistant turn. The adapter works on
-both live SDK objects and recorded JSON fixtures, so you can commit real
-sessions to your repo and replay them in CI without an API key. See
-[`examples/case_study_research_agent/`](examples/case_study_research_agent/)
-for a full end-to-end demo — a good session passes all six contracts, a
-runaway session trips at-most + not-call and fails the CI run.
-
-### From LangChain / LangGraph
-
-```python
-# If you have a list of AgentAction objects
-tool_calls = [
-    ToolCall(name=action.tool, args=action.tool_input)
-    for action in agent_actions
-]
-session = AgentSession(tool_calls=tool_calls)
-```
-
-### From OpenAI function calling
-
-```python
-# From ChatCompletion response with tool_calls
-tool_calls = [
-    ToolCall(name=tc.function.name, args=json.loads(tc.function.arguments))
-    for tc in response.choices[0].message.tool_calls
-]
-session = AgentSession(tool_calls=tool_calls)
-```
-
-### Manually in tests
-
-```python
-session = AgentSession(tool_calls=[
-    ToolCall(name="search", args={"query": "test"}),
-    ToolCall(name="summarize", args={}),
-])
-```
-
----
-
-## Running the demo
+## Tests and CI
 
 ```bash
-git clone https://github.com/rakshithmuda22/agentspec.git
-cd agentspec
+git clone https://github.com/rakshithmuda22/agentspec && cd agentspec
 pip install -e ".[dev]"
+pytest tests/ examples/ -q          # 173 passed
+python examples/why_agentspec.py
 python demo/demo.py
 ```
 
-The demo runs without any API key. It shows a well-behaved agent that passes all contracts and a broken agent that fails multiple contracts, side by side.
+173 tests across `tests/` and `examples/`, all offline. CI
+([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs them on Python 3.9–3.13
+with pyflakes, both demos and the stress tests, then builds the wheel, runs
+`twine check` and installs it into a clean venv.
 
----
+## Limitations
 
-## Tests
-
-```bash
-pytest tests/ -v
-# 98 passed in 0.07s
-```
-
-All tests run in mock mode. No API keys needed. No network calls.
-
----
-
-## Project structure
-
-```
-agentspec/
-  agentspec/           # The pip-installable package
-    __init__.py        # Public API: ContractSet, AgentSession, ToolCall, etc.
-    contracts.py       # Contract engine (all 7 contract types)
-    recorder.py        # Helper to build AgentSession from different sources
-    reporter.py        # Formatted report output (uses Python logging)
-    config.py          # Configuration (reads from environment variables)
-    pytest_plugin.py   # pytest fixtures (contract_spec, agent_session, etc.)
-    py.typed           # PEP 561 marker for type checker support
-  tests/               # 73 tests covering all contracts and edge cases
-  benchmarks/          # pytest-benchmark performance tests + stress tests
-  demo/                # Interactive demo (no API key needed)
-  pyproject.toml       # Package metadata and build config
-  LICENSE              # MIT
-```
-
----
-
-## Technical decisions
-
-**Why pure Python with zero dependencies?**
-Every dependency is a potential security risk, a version conflict, and install-time overhead. AgentSpec uses only Python standard library (dataclasses, enum, typing, logging). When you `pip install llm-agentspec`, nothing else gets installed. That's on purpose.
-
-**Why method calls instead of YAML config?**
-YAML works for simple cases. But when you need conditional logic ("search must be called at most `budget / cost_per_call` times"), YAML breaks down. Python is a language engineers already know. And you get IDE autocomplete for free.
-
-**Why first-occurrence semantics for ordering?**
-`must_call_before("search", "summarize")` checks whether the FIRST call to "search" came before the FIRST call to "summarize". This catches the most common bug: the agent summarized before it searched. If you need different semantics, the library is designed to be extended.
-
----
+- Rules see tool **names and arguments**, not meaning. A generic `bash` tool needs
+  argument rules (`where=m.arg_matches("cmd", r"\brm\b")`) to be useful.
+- In a live guard, liveness rules (`must_call`, `eventually`, `within_steps`) fail until
+  satisfied and so block early calls. Keep them in a separate end-of-run spec.
+- `FastGuard` has incremental versions of `must_not_call`, `must_call_at_most`,
+  `must_precede` / `requires_approval`, `never_after` / `must_not_call_after` and
+  `must_call`. Other rules and custom `add()` checkers still run in O(N).
+- `path_under` normalizes `..` but does not resolve symlinks. URLs need a scheme for
+  host rules to match (unparseable URLs are treated as not allowlisted).
+- The case-study conversations are hand-written in Anthropic format, not recorded
+  from a live model.
 
 ## Roadmap
 
-Things I want to add next:
+- `agentspec check traces/*.json --spec spec.py` CLI with JUnit XML output for CI.
+- A LangGraph / LangChain callback adapter (today: `from_dicts`).
+- Recorded traces from real model runs in the case study.
 
-1. **Framework adapters** - ready-made converters for Anthropic, OpenAI, LangChain, and OpenTelemetry traces so you don't have to build AgentSession manually
-2. **Probabilistic contracts** - `must_call_on_average(tool, n=2, over=100_runs)` for contracts that should hold statistically
-3. **JUnit XML output** - so contract results show up natively in GitHub Actions and Jenkins
-4. **VS Code extension** - inline visualization of contract results
+## Project layout
 
----
-
-## Contributing
-
-Contributions are welcome. If you want to add a new contract type, a framework adapter, or fix a bug:
-
-1. Fork the repo
-2. Create a branch
-3. Write tests for your change
-4. Make sure `pytest tests/ -v` passes
-5. Open a PR
-
----
+```
+agentspec/
+  contracts.py     contract engine, reports, severities, decisions
+  incremental.py   FastGuard (incremental live guard)
+  runtime.py       GuardedSession, enforce(), Blocked / ApprovalRequired
+  matchers.py      where= predicates (paths, hosts, args, combinators)
+  packs.py         ready-made rule packs
+  adapters/        anthropic.py, openai.py, generic.py (dicts + OTel spans)
+  pytest_plugin.py fixtures + assert_satisfies / assert_violates
+  recorder.py      mock sessions + an optional live Claude tool-use loop
+tests/             unit, scenario, adapter and differential tests
+examples/          why_agentspec.py, Anthropic-format case study
+benchmarks/        pytest-benchmark, stress tests, live-guard benchmark
+```
 
 ## License
 
-MIT. Use it however you want.
-
----
-
-Built by [Sai Rakshith Muda](https://github.com/rakshithmuda22) while building AI agents and getting frustrated that there was no simple way to test their behavior.
+MIT. Built by [Sai Rakshith Muda](https://github.com/rakshithmuda22).
