@@ -3,7 +3,6 @@ Proper benchmarks using pytest-benchmark (industry standard).
 
 Run: pytest benchmarks/test_benchmark.py --benchmark-only
 """
-import pytest
 from agentspec import ContractSet, AgentSession, ToolCall
 
 

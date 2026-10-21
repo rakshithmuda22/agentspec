@@ -1,7 +1,6 @@
 {
   "description": "The bug AgentSpec catches: a research agent that falls into a search loop, never summarizes, and eventually calls delete_file as a cleanup step. A reviewer eyeballing the trace might miss this — a contract can't.",
-  "recorded_at": "2026-04-14",
-  "model": "claude-sonnet-4-5",
+  "source": "hand-written fixture in Anthropic Messages API format (not a live recording)",
   "bug_class": "runaway tool loop + unauthorized tool call",
   "messages": [
     {

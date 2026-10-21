@@ -1,7 +1,6 @@
 {
-  "description": "Claude Sonnet 4.5 running a research agent with search + summarize + write_report tools. This is the expected well-behaved trajectory: search twice, summarize, write report. No retries, no forbidden tools, no infinite-search loops.",
-  "recorded_at": "2026-04-14",
-  "model": "claude-sonnet-4-5",
+  "description": "A research agent with search + summarize + write_report tools. This is the expected well-behaved trajectory: search twice, summarize, write report. No retries, no forbidden tools, no infinite-search loops.",
+  "source": "hand-written fixture in Anthropic Messages API format (not a live recording)",
   "messages": [
     {
       "role": "user",

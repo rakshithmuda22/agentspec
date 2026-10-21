@@ -14,7 +14,6 @@ import time
 import statistics
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-import pytest
 from agentspec import ContractSet, AgentSession, ToolCall
 
 
@@ -217,7 +216,7 @@ class TestConcurrency:
 class TestMemoryStability:
 
     def test_no_memory_leak_on_repeated_spec_creation(self):
-        """Create and discard 10,000 ContractSets. Should not leak."""
+        """Create, check and discard 10,000 ContractSets in a loop."""
         for i in range(10_000):
             spec = ContractSet(f"spec_{i}")
             spec.must_call("search")
@@ -226,4 +225,4 @@ class TestMemoryStability:
             report = spec.check(session)
             assert report.overall.value == "PASS"
         # If we get here without OOM, we passed
-        print("\n  10K spec create/discard cycles: OK (no memory leak)")
+        print("\n  10K spec create/check/discard cycles: OK")

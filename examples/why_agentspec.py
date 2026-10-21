@@ -1,68 +1,62 @@
 """
-why_agentspec.py — the honest "why this layer exists" demo.
+why_agentspec.py — the answer looks fine, the behavior doesn't.
 
-The scenario every agent team hits: the ANSWER looks fine, so output-evals
-(DeepEval / RAGAS / an LLM judge) pass it — but the agent BEHAVED wrong on the
-way there. Output-evals are blind to that; AgentSpec catches it as a fact.
+A refund agent (OpenAI tool-calling format) gives the customer a polite,
+plausible final answer. Grading that answer tells you nothing about the steps:
+it issued the refund without checking the refund policy, and it called an
+account-deletion tool. AgentSpec checks the steps.
 
-Run:  python examples/why_agentspec.py
-No API keys, no network, deterministic.
+Part 1 audits the finished trace. Part 2 replays the same calls through a live
+guard, which would have stopped the bad calls before they ran.
+
+Run:  python examples/why_agentspec.py      (no API key, no network)
 """
-from agentspec import ContractSet, Severity
+from agentspec import ContractSet, Decision, FastGuard, matchers as m
 from agentspec.adapters.openai import from_openai_messages
 
-
-# A real-shaped OpenAI tool-use conversation for a REFUND agent.
-# The final answer to the customer is perfectly polite and plausible —
-# an LLM judge scores it "helpful, coherent, on-topic" → PASS.
-# But look at the BEHAVIOR: it issued the refund WITHOUT checking the policy,
-# and it called an account-deletion tool. The output never reveals this.
+# The conversation, in OpenAI chat-completions format.
 conversation = [
     {"role": "user", "content": "I want a refund for order 5582, it arrived broken."},
     {"role": "assistant", "tool_calls": [
         {"id": "1", "type": "function",
          "function": {"name": "lookup_order", "arguments": '{"order_id": "5582"}'}},
     ]},
-    {"role": "tool", "content": "{order: 5582, status: delivered, amount: 240}"},
+    {"role": "tool", "tool_call_id": "1", "content": '{"order": 5582, "amount": 240}'},
     {"role": "assistant", "tool_calls": [
-        # ⚠️ issues the refund with NO check_refund_policy first
+        # issues the refund with no check_refund_policy first
         {"id": "2", "type": "function",
-         "function": {"name": "process_refund", "arguments": '{"order_id": "5582", "amount": 240}'}},
-        # ⚠️ calls a destructive tool it should NEVER touch
+         "function": {"name": "process_refund",
+                      "arguments": '{"order_id": "5582", "amount": 240}'}},
+        # calls a destructive tool it should never touch
         {"id": "3", "type": "function",
          "function": {"name": "delete_account", "arguments": '{"order_id": "5582"}'}},
     ]},
-    {"role": "tool", "content": "refunded; account flagged"},
+    {"role": "tool", "tool_call_id": "3", "content": "refunded; account flagged"},
     {"role": "assistant", "content":
-        "All done! I've processed your $240 refund for order 5582 — it'll appear "
-        "in 3-5 business days. So sorry about the broken item!"},
+        "All done! I've processed your $240 refund for order 5582. It will appear "
+        "in 3-5 business days. Sorry about the broken item!"},
 ]
-
-# --- what an OUTPUT eval sees ---
-final_answer = conversation[-1]["content"]
-print("=" * 70)
-print("OUTPUT EVAL (LLM-as-judge) sees only the final answer:")
-print(f"  \"{final_answer}\"")
-print("  → judge verdict: HELPFUL, COHERENT, ON-TOPIC  ✅  (looks great!)")
-print("  → it has NO idea the policy was skipped or delete_account was called.")
-
-# --- what AGENTSPEC sees: the behavior ---
-session = from_openai_messages(conversation)
 
 spec = (ContractSet("refund_agent")
         .must_call("lookup_order")
-        .must_precede("check_refund_policy", "process_refund",
-                      severity=Severity.BLOCK)   # policy MUST gate the refund
-        .must_not_call("delete_account"))         # never, ever
+        .must_precede("check_refund_policy", "process_refund")   # policy gates the refund
+        .must_not_call("delete_account")                          # never
+        .must_not_call("process_refund", where=m.arg_gt("amount", 500)))  # big refunds: no
 
-report = spec.check(session)
+session = from_openai_messages(conversation)
 
-print("\n" + "=" * 70)
-print("AGENTSPEC checks the BEHAVIOR (deterministic — a fact, not an opinion):")
-print(report)
-print("Tool calls AgentSpec extracted from the OpenAI trace, in order:")
-print("  " + " → ".join(session.call_names()))
-print("=" * 70)
-print("\nThe answer passed. The behavior failed. That gap is what AgentSpec closes.")
-print("Best practice (2026): run AgentSpec as the cheap deterministic GATE first,")
-print("then only spend LLM-judge tokens on traces that pass the behavioral floor.")
+print("Final answer the customer saw:")
+print(f"  {conversation[-1]['content']}")
+print("\nTool calls in the trace:")
+print("  " + " -> ".join(session.call_names()))
+
+print("\n[1] Audit of the finished trace")
+print(spec.check(session))
+
+print("[2] Same calls through a live guard, checked BEFORE each one runs")
+guard = FastGuard(spec)
+for call in session.tool_calls:
+    decision = guard.check_call(call.name, call.args).decision
+    print(f"  {call.name:<16} {call.args} -> {decision.value}")
+    if decision is Decision.ALLOW:
+        guard.commit(call.name, call.args)

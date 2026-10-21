@@ -1,16 +1,18 @@
 """Case study: catching real agent bugs with AgentSpec contracts.
 
-This is a realistic example for a research agent. The same five contracts
-below are what you'd put in a CI job for a production research-style agent.
-When the agent behaves, all five pass. When the agent goes off the rails
-(search loop + unauthorized cleanup), two contracts fail and the CI run
-is blocked — without any LLM judge, without any model call.
+This is a realistic example for a research agent. The six contracts below
+are what you'd put in a CI job for a research-style agent. When the agent
+behaves, all six pass. When the agent goes off the rails (search loop +
+unauthorized cleanup), the run fails and CI is blocked — without any LLM
+judge, without any model call.
 
 Run it:
     pytest examples/case_study_research_agent/ -v
 
-Recorded sessions live in ./fixtures/. They match Anthropic's Message
-format exactly, so the same test works against live SDK output.
+The sessions in ./fixtures/ are hand-written conversations in Anthropic's
+Messages API format (assistant `tool_use` blocks + user `tool_result`
+blocks), so the same test works unchanged on a conversation you save from a
+real run.
 """
 from __future__ import annotations
 
