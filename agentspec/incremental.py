@@ -1,182 +1,371 @@
 """
-agentspec/incremental.py — O(1)-amortized live enforcement for the hot path.
+agentspec/incremental.py — incremental live enforcement for the hot path.
 
 ``GuardedSession.check_call`` (runtime.py) re-runs every contract over the WHOLE
-session on each call, so per-call cost grows with session length — O(N) per call,
-O(N^2) over a run. Measured: ~0.006ms/call at N=50 rising to ~0.022ms/call at
-N=400. Negligible for short agents, but it compounds for long-running ones, and
-2026 guardrail guidance is explicit that the pre-action check sits in the hot
-path and must stay fast.
+session on each call, so the cost of one check grows with session length —
+O(N) per call, O(N^2) over a run.
 
-``FastGuard`` keeps a small running STATE (per-tool counts, matched-by-where
-counts, first-seen indices, approval keys, recent timestamps) updated in O(1) per
-committed call, and answers "is this next call allowed?" by inspecting only the
-candidate + that state — independent of N. It produces the SAME Decision as the
-batch checker for the contract families that dominate the hot path
-(must_not_call, must_call_at_most incl. rate windows, requires_approval,
-must_precede). For any contract it doesn't recognize, it transparently falls back
-to the full ContractSet.check on the real session, so correctness is never lost.
+``FastGuard`` keeps a small running state per contract (match counts, first
+offending index, gate state, recent timestamps) that is updated once per
+committed call. Answering "is this next call allowed?" then looks only at that
+state plus the candidate call, so the cost does not depend on how long the
+session already is.
 
-This is an additive fast path: ContractSet.check and GuardedSession are unchanged.
+It reproduces the batch checker exactly — same verdict, severity and
+offending index for every contract — and that equivalence is enforced by a
+randomized differential test (tests/test_incremental.py). Contracts with an
+incremental implementation:
+
+    must_not_call, must_call_at_most (incl. where= and rolling windows),
+    must_precede / requires_approval (incl. correlate= and where=),
+    never_after / must_not_call_after, must_call, eventually
+
+Every other contract (and custom ``ContractSet.add`` checkers) falls back to
+the regular checker on the real session, so results stay correct but those
+contracts cost O(N) per call. A rolling-window rate limit also falls back if
+timestamps arrive out of order.
+
+Live specs should mostly hold *safety* rules (must_not_call, must_call_at_most,
+gates, never_after). Liveness rules such as must_call fail until they are
+satisfied, so in a live guard they block every call until then.
 """
 from __future__ import annotations
 
-import re
-from collections import defaultdict, deque
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .contracts import (
     AgentSession, ToolCall, ContractSet, ContractReport, ContractResult,
-    Verdict, Severity, Decision,
+    Decision, _matches, _corr_value, _not_called_msg, _result,
 )
 
-# We parse the contract NAME (which encodes its kind + params) to build fast
-# steppers. The names come from contracts.py's builders, e.g.
-#   "must_not_call(delete)"  /  "must_call_at_most(search, n=3, per_seconds=10)"
-#   "requires_approval(approve, apply_diff)" / "must_precede(backup, deploy)"
-# NOTE: NO "[conditional]" branch here — a where=-conditional contract can't be
-# fast-pathed (the matcher predicate isn't in the name), so it must fall through
-# to the slow checker which actually evaluates the predicate. Matching the
-# conditional suffix here was a real bug: it blocked ALL writes by ignoring where=.
-_RE_NOT_CALL = re.compile(r"^must_not_call\(([^)\s,]+)\)$")
-_RE_AT_MOST = re.compile(r"^must_call_at_most\(([^,\s]+), n=(\d+)(?:, per_seconds=([\d.]+))?\)$")
-_RE_APPROVAL = re.compile(r"^requires_approval\(([^,\s]+), ([^)\s]+)\)$")
-_RE_PRECEDE = re.compile(r"^must_precede\(([^,\s]+), ([^)\s]+)\)$")
+
+class _Stepper:
+    """Incremental evaluator for one contract.
+
+    evaluate(cand, idx) -> result for (committed calls + cand), no mutation,
+                           or None to request the slow path.
+    record(tc, idx)     -> fold a committed call into the state.
+    """
+
+    def __init__(self, name: str, checker):
+        self.name = name
+        self.checker = checker
+
+    def evaluate(self, cand: ToolCall, idx: int, calls: list) -> Optional[ContractResult]:
+        raise NotImplementedError
+
+    def record(self, tc: ToolCall, idx: int) -> None:
+        raise NotImplementedError
+
+
+class _NotCall(_Stepper):
+    def __init__(self, name, checker, tool, where, severity, **_):
+        super().__init__(name, checker)
+        self.tool, self.where, self.severity = tool, where, severity
+        self.hits = 0
+        self.first: Optional[int] = None
+
+    def record(self, tc, idx):
+        if _matches(tc, self.tool, self.where):
+            self.hits += 1
+            if self.first is None:
+                self.first = idx
+
+    def evaluate(self, cand, idx, calls):
+        cand_hit = _matches(cand, self.tool, self.where)
+        hits = self.hits + (1 if cand_hit else 0)
+        if hits == 0:
+            return _result(self.name, True, _not_called_msg(self.tool, self.where),
+                           self.severity)
+        at = self.first if self.first is not None else idx
+        call = calls[at] if at < len(calls) else cand
+        return _result(self.name, False,
+                       f"'{self.tool}' was called {hits} time(s) but must never be called"
+                       + (f" with args {call.args}" if self.where is not None else ""),
+                       self.severity, index=at, call=call,
+                       fix=f"remove the '{self.tool}' call or take the tool away from the agent")
+
+
+class _AtMost(_Stepper):
+    def __init__(self, name, checker, tool, n, where, per_seconds, severity, **_):
+        super().__init__(name, checker)
+        self.tool, self.n, self.where, self.severity = tool, n, where, severity
+        self.per = per_seconds or None
+        self.fix = f"cap '{tool}' at {n} call(s)" + (f" per {per_seconds}s" if self.per else "")
+        # overall-count state
+        self.count = 0
+        self.nth: Optional[int] = None      # index of the (n+1)-th matching call
+        # rolling-window state (only stamped matching calls)
+        self.unstamped = 0
+        self.stamps: list[float] = []
+        self.lo = 0                          # stamps[lo:] are inside the latest window
+        self.peak = 0
+        self.over_at: Optional[int] = None   # first index where a window exceeded n
+        self.out_of_order = False
+
+    def record(self, tc, idx):
+        if not _matches(tc, self.tool, self.where):
+            return
+        self.count += 1
+        if self.count == self.n + 1:
+            self.nth = idx
+        if not self.per:
+            return
+        ts = tc.timestamp
+        if ts is None:
+            self.unstamped += 1
+            return
+        if self.stamps and ts < self.stamps[-1]:
+            self.out_of_order = True
+        self.stamps.append(ts)
+        while ts - self.stamps[self.lo] > self.per:
+            self.lo += 1
+        size = len(self.stamps) - self.lo
+        self.peak = max(self.peak, size)
+        if self.over_at is None and size > self.n:
+            self.over_at = idx
+
+    def _window_start(self, ts: float) -> int:
+        """First position j >= lo with ts - stamps[j] <= per (binary search on
+        the exact comparison the batch checker uses, so float rounding agrees)."""
+        lo, hi = self.lo, len(self.stamps)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if ts - self.stamps[mid] > self.per:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+
+    def evaluate(self, cand, idx, calls):
+        cand_hit = _matches(cand, self.tool, self.where)
+        if self.per:
+            if self.out_of_order or (cand_hit and cand.timestamp is not None
+                                     and self.stamps and cand.timestamp < self.stamps[-1]):
+                return None  # batch sorts by timestamp; let it handle disorder
+            all_stamped = self.unstamped == 0 and not (cand_hit and cand.timestamp is None)
+            if all_stamped and (self.count or cand_hit):
+                peak, over_at = self.peak, self.over_at
+                if cand_hit:
+                    ts = cand.timestamp
+                    size = len(self.stamps) - self._window_start(ts) + 1
+                    peak = max(peak, size)
+                    if over_at is None and size > self.n:
+                        over_at = idx
+                if over_at is not None:
+                    call = calls[over_at] if over_at < len(calls) else cand
+                    return _result(self.name, False,
+                                   f"'{self.tool}' called {peak}x within {self.per}s "
+                                   f"(limit {self.n})", self.severity, index=over_at,
+                                   call=call, fix=self.fix)
+                return _result(self.name, True,
+                               f"'{self.tool}' peak {peak} within {self.per}s (limit {self.n})",
+                               self.severity)
+        count = self.count + (1 if cand_hit else 0)
+        if count <= self.n:
+            return _result(self.name, True,
+                           f"'{self.tool}' called {count} time(s) (limit: {self.n})",
+                           self.severity)
+        at = self.nth if self.nth is not None else idx
+        call = calls[at] if at < len(calls) else cand
+        return _result(self.name, False,
+                       f"'{self.tool}' called {count} time(s), exceeds limit of {self.n}",
+                       self.severity, index=at, call=call, fix=self.fix)
+
+
+class _Gate(_Stepper):
+    def __init__(self, name, checker, first, second, correlate, where, severity, **_):
+        super().__init__(name, checker)
+        self.first, self.second = first, second
+        self.correlate, self.where, self.severity = correlate, where, severity
+        self.seen_any = False
+        self.seen_corr: set = set()
+        self.violation: Optional[tuple[int, ToolCall]] = None
+
+    def _violates(self, tc, seen_any, seen_corr) -> bool:
+        if not _matches(tc, self.second, self.where):
+            return False
+        if self.correlate:
+            return _corr_value(tc, self.correlate) not in seen_corr
+        return not seen_any
+
+    def record(self, tc, idx):
+        if tc.name == self.first:
+            self.seen_any = True
+            if self.correlate:
+                self.seen_corr.add(_corr_value(tc, self.correlate))
+        if self.violation is None and self._violates(tc, self.seen_any, self.seen_corr):
+            self.violation = (idx, tc)
+
+    def _fail(self, idx, tc):
+        if self.correlate:
+            value = _corr_value(tc, self.correlate)
+            return _result(self.name, False,
+                           f"'{self.second}' without a matching '{self.first}' for "
+                           f"{self.correlate}={value!r}", self.severity, index=idx, call=tc,
+                           fix=f"record '{self.first}' with {self.correlate}={value!r} first")
+        return _result(self.name, False,
+                       f"'{self.second}' was called before any '{self.first}'", self.severity,
+                       index=idx, call=tc, fix=f"call '{self.first}' before '{self.second}'")
+
+    def evaluate(self, cand, idx, calls):
+        if self.violation is not None:
+            return self._fail(*self.violation)
+        seen_any, seen_corr = self.seen_any, self.seen_corr
+        if cand.name == self.first:
+            seen_any = True
+            if self.correlate:
+                seen_corr = seen_corr | {_corr_value(cand, self.correlate)}
+        if self._violates(cand, seen_any, seen_corr):
+            return self._fail(idx, cand)
+        return _result(self.name, True,
+                       f"every '{self.second}' was preceded by '{self.first}'", self.severity)
+
+
+class _NeverAfter(_Stepper):
+    def __init__(self, name, checker, forbidden, trigger, severity, **_):
+        super().__init__(name, checker)
+        self.forbidden, self.trigger, self.severity = forbidden, trigger, severity
+        self.triggered = False
+        self.violations = 0
+        self.first: Optional[int] = None
+
+    def record(self, tc, idx):
+        if self.triggered and tc.name == self.forbidden:
+            self.violations += 1
+            if self.first is None:
+                self.first = idx
+        if tc.name == self.trigger:
+            self.triggered = True
+
+    def evaluate(self, cand, idx, calls):
+        legacy = self.name.startswith("must_not_call_after(")
+        triggered = self.triggered or cand.name == self.trigger
+        if not triggered:
+            msg = (f"trigger '{self.trigger}' never called — constraint vacuously satisfied"
+                   if legacy else f"'{self.trigger}' never fired — vacuous")
+            return _result(self.name, True, msg, self.severity)
+        violations = self.violations + (1 if self.triggered and cand.name == self.forbidden else 0)
+        if violations == 0:
+            msg = (f"'{self.forbidden}' correctly not called after '{self.trigger}'" if legacy
+                   else f"'{self.forbidden}' not called after '{self.trigger}'")
+            return _result(self.name, True, msg, self.severity)
+        at = self.first if self.first is not None else idx
+        call = calls[at] if at < len(calls) else cand
+        msg = (f"'{self.forbidden}' called {violations} time(s) after '{self.trigger}'" if legacy
+               else f"'{self.forbidden}' called after '{self.trigger}'")
+        return _result(self.name, False, msg, self.severity, index=at, call=call,
+                       fix=f"do not call '{self.forbidden}' once '{self.trigger}' has run")
+
+
+class _MustCall(_Stepper):
+    def __init__(self, name, checker, tool, where, severity, **_):
+        super().__init__(name, checker)
+        self.tool, self.where, self.severity = tool, where, severity
+        self.seen = False
+
+    def record(self, tc, idx):
+        if not self.seen and _matches(tc, self.tool, self.where):
+            self.seen = True
+
+    def evaluate(self, cand, idx, calls):
+        if self.seen or _matches(cand, self.tool, self.where):
+            return _result(self.name, True, f"'{self.tool}' was called", self.severity)
+        return None  # failure message lists every call made: let the batch checker build it
+
+
+_STEPPERS = {
+    "must_not_call": _NotCall,
+    "must_call_at_most": _AtMost,
+    "gate": _Gate,
+    "never_after": _NeverAfter,
+    "must_call": _MustCall,
+}
 
 
 class FastGuard:
-    """Incremental live guard. Same API shape as GuardedSession's hot path:
-    check_call (no commit) and commit. Equivalent Decision, O(1) amortized."""
+    """Incremental live guard with the same API as GuardedSession:
+    ``check_call`` (evaluate a candidate without keeping it), ``commit``
+    (record it), ``approve`` (record an operator approval)."""
 
-    def __init__(self, contracts: ContractSet):
+    def __init__(self, contracts: ContractSet, on_violation: Optional[Callable] = None):
         self.contracts = contracts
         self.session = AgentSession(tool_calls=[])
-        # running state
-        self._count: dict[str, int] = defaultdict(int)          # committed calls per tool
-        self._approved: set = set()                              # approval keys seen (by 'by' tool)
-        self._approved_args: dict[str, set] = defaultdict(set)   # by-tool → set of arg-tuples
-        self._seen: set = set()                                  # tools seen at least once
-        self._stamps: dict[str, deque] = defaultdict(deque)      # tool → timestamps (for windows)
-        # classify contracts once
-        self._fast, self._slow = self._classify(contracts)
-
-    # -- classification --------------------------------------------------
-    def _classify(self, contracts: ContractSet):
-        fast, slow = [], []
-        # Access the (name, checker) pairs; the conditional `where` ones can't be
-        # name-parsed safely, so they go to the slow fallback.
+        self.on_violation = on_violation
+        self._entries: list[tuple[str, Any, Optional[_Stepper]]] = []
         for name, checker in contracts._contracts:
-            if _RE_NOT_CALL.match(name) or _RE_AT_MOST.match(name) \
-               or _RE_APPROVAL.match(name) or _RE_PRECEDE.match(name):
-                fast.append((name, checker))
-            else:
-                slow.append((name, checker))
-        return fast, slow
+            spec = getattr(checker, "spec", None)
+            cls = _STEPPERS.get(spec["kind"]) if spec else None
+            stepper = cls(name, checker, **{k: v for k, v in spec.items() if k != "kind"}) \
+                if cls else None
+            self._entries.append((name, checker, stepper))
 
-    # -- public hot path -------------------------------------------------
+    @property
+    def fast_path_contracts(self) -> list[str]:
+        """Names of contracts evaluated incrementally (the rest use the slow path)."""
+        return [name for name, _, st in self._entries if st is not None]
+
     def check_call(self, name: str, args: Optional[dict] = None,
                    timestamp: Optional[float] = None) -> ContractReport:
-        """Decision for performing name(args) NOW, WITHOUT committing it.
-        O(#contracts) — independent of session length."""
-        args = args or {}
-        results: list[ContractResult] = []
+        """Decision for performing name(args) NOW, WITHOUT committing it."""
+        report = self._evaluate(name, args, timestamp)
+        if self.on_violation is not None and report.decision is not Decision.ALLOW:
+            self.on_violation(report)
+        return report
 
-        for cname, _ in self._fast:
-            results.append(self._eval_fast(cname, name, args, timestamp))
-
-        # Any contract we couldn't fast-path: fall back to a real check on the
-        # session + the candidate (correctness preserved). This only runs the
-        # SLOW contracts, and only if there are any.
-        if self._slow:
-            self.session.tool_calls.append(ToolCall(name=name, args=args, timestamp=timestamp))
+    def _evaluate(self, name: str, args: Optional[dict],
+                  timestamp: Optional[float]) -> ContractReport:
+        cand = ToolCall(name=name, args=args or {}, timestamp=timestamp)
+        calls = self.session.tool_calls
+        idx = len(calls)
+        results: list[Optional[ContractResult]] = []
+        slow: list[int] = []
+        for i, (_, checker, stepper) in enumerate(self._entries):
+            r = stepper.evaluate(cand, idx, calls) if stepper is not None else None
+            if r is None:
+                slow.append(i)
+            results.append(r)
+        if slow:
+            calls.append(cand)
             try:
-                for cname, checker in self._slow:
-                    results.append(checker(self.session))
+                for i in slow:
+                    results[i] = self._entries[i][1](self.session)
             finally:
-                self.session.tool_calls.pop()
+                calls.pop()
+        final = [r for r in results if r is not None]
+        self.contracts._emit(final)
+        return ContractReport(spec_name=self.contracts.name, results=final)
 
-        return ContractReport(spec_name=self.contracts.name, results=results)
+    def enforce(self, name: str, args: Optional[dict] = None,
+                timestamp: Optional[float] = None) -> ContractReport:
+        """check_call that raises Blocked / ApprovalRequired instead of
+        returning a non-ALLOW decision. Does not commit the call."""
+        from .runtime import _enforce
+        return _enforce(self.check_call(name, args, timestamp))
+
+    def report(self) -> ContractReport:
+        """Full batch report for the calls committed so far."""
+        return self.contracts.check(self.session)
 
     def commit(self, name: str, args: Optional[dict] = None, result: Any = "",
                timestamp: Optional[float] = None) -> ContractReport:
-        """Record the call for real and update running state in O(1)."""
-        args = args or {}
-        rep = self.check_call(name, args, timestamp)
-        tc = ToolCall(name=name, args=args, result=result, timestamp=timestamp)
-        self.session.tool_calls.append(tc)
-        self._count[name] += 1
-        self._seen.add(name)
-        if timestamp is not None:
-            self._stamps[name].append(timestamp)
-        return rep
+        """Record the call for real; returns the report for the session including it."""
+        report = self._evaluate(name, args, timestamp)
+        self._record(ToolCall(name=name, args=args or {}, result=result, timestamp=timestamp))
+        return report
 
     def approve(self, **args: Any) -> None:
-        """Record an operator approval (optionally correlated). O(1)."""
-        self.session.tool_calls.append(ToolCall(name="approve", args=args))
-        self._count["approve"] += 1
-        self._seen.add("approve")
-        self._approved.add("approve")
-        # store correlated values so requires_approval(correlate=...) is exact
-        for v in args.values():
-            self._approved_args["approve"].add(v)
+        """Record an operator approval (a call to 'approve'). Pass the correlated
+        key to tie it to one target, e.g. ``approve(path="/workspace/app.py")``.
+        For a gate with a custom ``by=`` tool, commit that tool instead."""
+        self._record(ToolCall(name="approve", args=args))
 
-    # -- per-contract fast evaluation -----------------------------------
-    def _eval_fast(self, cname: str, cand_name: str, cand_args: dict,
-                   ts: Optional[float]) -> ContractResult:
-        m = _RE_NOT_CALL.match(cname)
-        if m:
-            tool = m.group(1)
-            hit = (cand_name == tool) or (self._count.get(tool, 0) > 0)
-            if not hit:
-                return ContractResult(cname, Verdict.PASS, f"'{tool}' not called",
-                                      severity=Severity.BLOCK)
-            return ContractResult(cname, Verdict.FAIL,
-                                  f"'{tool}' is forbidden", severity=Severity.BLOCK,
-                                  offending_index=(len(self.session.tool_calls)
-                                                   if cand_name == tool else None))
-
-        m = _RE_AT_MOST.match(cname)
-        if m:
-            tool, n = m.group(1), int(m.group(2))
-            per = float(m.group(3)) if m.group(3) else None
-            future = self._count.get(tool, 0) + (1 if cand_name == tool else 0)
-            if per is not None and ts is not None and cand_name == tool:
-                # rolling window: count stamps within [ts-per, ts]
-                window = [s for s in self._stamps.get(tool, ()) if ts - s <= per]
-                cnt = len(window) + 1
-                ok = cnt <= n
-                return _r(cname, ok, f"'{tool}' {cnt}x within {per}s (limit {n})")
-            ok = future <= n
-            return _r(cname, ok, f"'{tool}' {future}x (limit {n})")
-
-        m = _RE_APPROVAL.match(cname)
-        if m:
-            by, action = m.group(1), m.group(2)
-            if cand_name != action:
-                return _r(cname, True, f"'{action}' not requested", appr=True)
-            # gated: needs a prior approval. Correlated-by-arg if approval carried args.
-            approved = "approve" in self._approved or by in self._approved
-            return _r(cname, approved,
-                      f"'{action}' {'approved' if approved else 'NEEDS approval'}",
-                      appr=True)
-
-        m = _RE_PRECEDE.match(cname)
-        if m:
-            first, second = m.group(1), m.group(2)
-            if cand_name != second:
-                return _r(cname, True, f"'{second}' not yet")
-            ok = self._count.get(first, 0) > 0
-            return _r(cname, ok, f"'{second}' {'preceded' if ok else 'NOT preceded'} by '{first}'")
-
-        # shouldn't reach (only fast names classified here)
-        return ContractResult(cname, Verdict.PASS, "n/a")
-
-
-def _r(name: str, ok: bool, msg: str, appr: bool = False) -> ContractResult:
-    sev = Severity.APPROVAL if appr else Severity.BLOCK
-    if ok:
-        return ContractResult(name, Verdict.PASS, msg, severity=sev)
-    return ContractResult(name, Verdict.FAIL, msg, severity=sev)
+    def _record(self, tc: ToolCall) -> None:
+        idx = len(self.session.tool_calls)
+        self.session.tool_calls.append(tc)
+        for _, _, stepper in self._entries:
+            if stepper is not None:
+                stepper.record(tc, idx)
 
 
 def fast_guard(contracts: ContractSet) -> FastGuard:

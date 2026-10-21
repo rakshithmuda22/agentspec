@@ -6,7 +6,7 @@ These are not quality metrics (no LLM-graded hallucination scores).
 They are deterministic pass/fail assertions about tool-call sequences.
 
 Example usage:
-    from agentspec.contracts import AgentSession, ContractSet
+    from agentspec.contracts import AgentSession, ContractSet, ToolCall
 
     spec = ContractSet("research_agent")
     spec.must_call("search")
@@ -22,18 +22,23 @@ Example usage:
     report = spec.check(session)
     print(report)  # pass/fail per contract, overall verdict
 
-v0.3 — argument-aware + enforceable (all additive, backwards compatible):
-  * `where=` predicates make any contract depend on a call's ARGS, not just its
-    name (see agentspec.matchers). e.g. must_not_call("write", where=path_not_under("/sb"))
-  * severities (BLOCK / APPROVAL / WARN / AUDIT) and a 3-way ContractReport.decision
-  * `requires_approval` / `must_precede` — correct human-in-the-loop gates that
-    pass vacuously when the gated action never happens (unlike must_call_before,
-    which by design requires BOTH calls).
-  * `must_call_at_most(..., per_seconds=)` rolling-window rate limit.
+Beyond tool names, contracts can also:
+  * depend on a call's ARGS via `where=` predicates (see agentspec.matchers),
+    e.g. must_not_call("write", where=path_not_under("/sandbox"))
+  * carry a severity (BLOCK / APPROVAL / WARN / AUDIT) that rolls up into a
+    3-way ContractReport.decision (allow / block / require_approval)
+  * express gates (`must_precede`, `requires_approval`) that pass vacuously
+    when the gated action never happens (unlike must_call_before, which by
+    design requires BOTH calls)
+  * rate-limit within a rolling time window (`must_call_at_most(..., per_seconds=)`)
+
+Every built-in contract also records a machine-readable description of itself
+(``checker.spec``) so the incremental live guard (agentspec.incremental) can
+evaluate it from running state instead of re-scanning the whole session.
 """
 from __future__ import annotations
 from dataclasses import dataclass, field
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 from enum import Enum
 
 
@@ -57,7 +62,7 @@ class Decision(str, Enum):
     REQUIRE_APPROVAL = "require_approval"
 
 
-# A matcher inspects one ToolCall's arguments and returns True/False.
+# A matcher inspects one ToolCall and returns True/False.
 Matcher = Callable[["ToolCall"], bool]
 
 # Severities that produce a hard FAIL (everything else is advisory WARN).
@@ -82,8 +87,8 @@ class AgentSession:
     A recorded agent execution: the sequence of tool calls made during one run.
     This is what you replay against contracts.
 
-    In production, you'd build this from OpenTelemetry traces, LangSmith traces,
-    or any agent framework that logs tool calls. In tests, you build it directly.
+    Build it with an adapter (agentspec.adapters: Anthropic, OpenAI, OpenTelemetry
+    spans, plain dicts) or directly in tests.
     """
     tool_calls: list[ToolCall]
     metadata: dict = field(default_factory=dict)
@@ -104,30 +109,36 @@ class AgentSession:
         return None
 
 
-def _matching(session: AgentSession, tool: str, where: Optional[Matcher]) -> list[ToolCall]:
-    """Calls to `tool` whose args also satisfy `where` (where=None → all of them)."""
-    out = []
-    for tc in session.tool_calls:
-        if tc.name == tool and (where is None or bool(where(tc))):
-            out.append(tc)
-    return out
+def _matches(tc: ToolCall, tool: str, where: Optional[Matcher]) -> bool:
+    """True if `tc` is a call to `tool` whose args also satisfy `where`."""
+    return tc.name == tool and (where is None or bool(where(tc)))
 
 
-def _result(name: str, ok: bool, message: str, severity: Severity) -> "ContractResult":
-    """Build a result, downgrading WARN/AUDIT violations to non-failing WARN."""
-    if ok:
-        return ContractResult(name, Verdict.PASS, message, severity=severity)
-    verdict = Verdict.FAIL if severity in _FAILING else Verdict.WARN
-    return ContractResult(name, verdict, message, severity=severity)
+def _matching(session: AgentSession, tool: str,
+              where: Optional[Matcher]) -> list[tuple[int, ToolCall]]:
+    """(index, call) pairs for calls to `tool` matching `where` (None → all)."""
+    return [(i, tc) for i, tc in enumerate(session.tool_calls) if _matches(tc, tool, where)]
+
+
+def _not_called_msg(tool: str, where: Optional[Matcher]) -> str:
+    if where is None:
+        return f"'{tool}' was correctly not called"
+    return f"no '{tool}' call matched the condition"
+
+
+def _corr_value(tc: ToolCall, key: str) -> Any:
+    """The value a gate correlates on (args[key]), or None if absent."""
+    return tc.args.get(key) if isinstance(tc.args, dict) else None
 
 
 @dataclass
 class ContractResult:
     """Result of checking one contract against a session.
 
-    Precision fields (v0.4, all optional): when a contract FAILS, it can point at
-    the EXACT offending call — its index in the trace, the args that broke it, and
-    a short fix hint — so debugging "which call violated this?" is immediate."""
+    When a contract fails because of a specific call, `offending_index` is that
+    call's position in the trace, `offending_args` are its args and `fix` is a
+    one-line remediation hint. They are None for failures that are about a call
+    that never happened (e.g. must_call)."""
     contract_name: str
     verdict: Verdict
     message: str
@@ -141,6 +152,19 @@ class ContractResult:
         loc = f" @call[{self.offending_index}]" if self.offending_index is not None else ""
         tip = f"  → fix: {self.fix}" if self.fix else ""
         return f"  [{icon}] {self.contract_name}{loc}: {self.message}{tip}"
+
+
+def _result(name: str, ok: bool, message: str, severity: Severity = Severity.BLOCK,
+            index: Optional[int] = None, call: Optional[ToolCall] = None,
+            fix: Optional[str] = None) -> ContractResult:
+    """Build a result. Violations of WARN/AUDIT contracts become a non-failing
+    WARN verdict; BLOCK/APPROVAL violations are a hard FAIL."""
+    if ok:
+        return ContractResult(name, Verdict.PASS, message, severity=severity)
+    verdict = Verdict.FAIL if severity in _FAILING else Verdict.WARN
+    args = dict(call.args) if call is not None and isinstance(call.args, dict) else None
+    return ContractResult(name, verdict, message, severity=severity,
+                          offending_index=index, offending_args=args, fix=fix)
 
 
 @dataclass
@@ -195,12 +219,21 @@ class ContractReport:
 
     def assert_all_pass(self):
         """Raise AssertionError if any contract failed. Use in pytest."""
+        __tracebackhide__ = True  # pytest: show the caller's line, not this one
         if self.overall == Verdict.FAIL:
-            failed_msgs = [r.message for r in self.results if r.verdict == Verdict.FAIL]
+            lines = []
+            for r in self.results:
+                if r.verdict != Verdict.FAIL:
+                    continue
+                loc = f" @call[{r.offending_index}]" if r.offending_index is not None else ""
+                lines.append(f"  - {r.contract_name}{loc}: {r.message}")
             raise AssertionError(
                 f"AgentSpec '{self.spec_name}' failed {self.failed} contract(s):\n"
-                + "\n".join(f"  - {m}" for m in failed_msgs)
+                + "\n".join(lines)
             )
+
+
+Checker = Callable[[AgentSession], ContractResult]
 
 
 class ContractSet:
@@ -217,12 +250,19 @@ class ContractSet:
         self.name = name
         # Each contract is stored as a (contract_name, checker_fn) tuple.
         # checker_fn: (AgentSession) -> ContractResult
-        self._contracts: list[tuple[str, object]] = []
+        self._contracts: list[tuple[str, Checker]] = []
+        self._on_event: Optional[Callable[[dict], Any]] = None
 
     def _validate_tool_name(self, tool: str, param_name: str = "tool") -> None:
         """Validate that a tool name is a non-empty string."""
         if not isinstance(tool, str) or not tool.strip():
             raise ValueError(f"{param_name} must be a non-empty string, got {tool!r}")
+
+    def _register(self, contract_name: str, check: Checker, kind: str, **params) -> "ContractSet":
+        """Store a checker plus a structured description of what it checks."""
+        check.spec = {"kind": kind, **params}  # type: ignore[attr-defined]
+        self._contracts.append((contract_name, check))
+        return self
 
     # ------------------------------------------------------------------
     # Contract definition methods
@@ -236,7 +276,7 @@ class ContractSet:
         contract_name = f"must_call({tool}){cond}"
 
         def check(session: AgentSession) -> ContractResult:
-            if _matching(session, tool, where):
+            if any(_matches(tc, tool, where) for tc in session.tool_calls):
                 return _result(contract_name, True, f"'{tool}' was called", severity)
             return _result(
                 contract_name, False,
@@ -244,8 +284,8 @@ class ContractSet:
                 severity,
             )
 
-        self._contracts.append((contract_name, check))
-        return self
+        return self._register(contract_name, check, "must_call",
+                              tool=tool, where=where, severity=severity)
 
     def must_not_call(self, tool: str, where: Optional[Matcher] = None,
                       severity: Severity = Severity.BLOCK) -> "ContractSet":
@@ -256,19 +296,20 @@ class ContractSet:
         contract_name = f"must_not_call({tool}){cond}"
 
         def check(session: AgentSession) -> ContractResult:
-            calls = _matching(session, tool, where)
-            if not calls:
-                return _result(contract_name, True,
-                               f"'{tool}' was correctly not called", severity)
+            hits = _matching(session, tool, where)
+            if not hits:
+                return _result(contract_name, True, _not_called_msg(tool, where), severity)
+            idx, first = hits[0]
             return _result(
                 contract_name, False,
-                f"'{tool}' was called {len(calls)} time(s) but must never be called"
-                + (f" with args {calls[0].args}" if where is not None else ""),
-                severity,
+                f"'{tool}' was called {len(hits)} time(s) but must never be called"
+                + (f" with args {first.args}" if where is not None else ""),
+                severity, index=idx, call=first,
+                fix=f"remove the '{tool}' call or take the tool away from the agent",
             )
 
-        self._contracts.append((contract_name, check))
-        return self
+        return self._register(contract_name, check, "must_not_call",
+                              tool=tool, where=where, severity=severity)
 
     def must_call_before(self, first: str, second: str) -> "ContractSet":
         """
@@ -286,27 +327,23 @@ class ContractSet:
             idx_second = session.index_of_first(second)
 
             if idx_first is None:
-                return ContractResult(
-                    contract_name, Verdict.FAIL,
-                    f"'{first}' was never called (required before '{second}')"
-                )
+                return _result(contract_name, False,
+                               f"'{first}' was never called (required before '{second}')")
             if idx_second is None:
-                return ContractResult(
-                    contract_name, Verdict.FAIL,
-                    f"'{second}' was never called (required after '{first}')"
-                )
+                return _result(contract_name, False,
+                               f"'{second}' was never called (required after '{first}')")
             if idx_first < idx_second:
-                return ContractResult(
-                    contract_name, Verdict.PASS,
-                    f"'{first}' (step {idx_first}) correctly precedes '{second}' (step {idx_second})"
-                )
-            return ContractResult(
-                contract_name, Verdict.FAIL,
-                f"'{second}' (step {idx_second}) was called before '{first}' (step {idx_first})"
-            )
+                return _result(
+                    contract_name, True,
+                    f"'{first}' (step {idx_first}) correctly precedes '{second}' (step {idx_second})")
+            return _result(
+                contract_name, False,
+                f"'{second}' (step {idx_second}) was called before '{first}' (step {idx_first})",
+                index=idx_second, call=session.tool_calls[idx_second],
+                fix=f"call '{first}' before '{second}'")
 
-        self._contracts.append((contract_name, check))
-        return self
+        return self._register(contract_name, check, "must_call_before",
+                              first=first, second=second)
 
     def _gate(self, first: str, second: str, correlate: Optional[str],
               where_second: Optional[Matcher], severity: Severity,
@@ -315,38 +352,40 @@ class ContractSet:
 
         If `second` happens, a `first` must precede it. Vacuously PASSES when
         `second` never happens. With `correlate`, a `second` is only satisfied by
-        a `first` sharing the same value for that arg key."""
+        an earlier `first` sharing the same value for that arg key."""
         self._validate_tool_name(first, "first")
         self._validate_tool_name(second, "second")
-        contract_name = f"{label}({first}, {second})"
-
-        def _corr(tc: ToolCall):
-            return (tc.args or {}).get(correlate) if correlate else None
+        cond = " [conditional]" if where_second is not None else ""
+        corr = f", correlate={correlate}" if correlate else ""
+        contract_name = f"{label}({first}, {second}{corr}){cond}"
 
         def check(session: AgentSession) -> ContractResult:
             seen_any = False
             seen_corr: set = set()
-            for tc in session.tool_calls:
+            for i, tc in enumerate(session.tool_calls):
                 if tc.name == first:
                     seen_any = True
                     if correlate:
-                        seen_corr.add(_corr(tc))
-                if tc.name == second and (where_second is None or bool(where_second(tc))):
+                        seen_corr.add(_corr_value(tc, correlate))
+                if _matches(tc, second, where_second):
                     if correlate:
-                        if _corr(tc) not in seen_corr:
+                        value = _corr_value(tc, correlate)
+                        if value not in seen_corr:
                             return _result(
                                 contract_name, False,
                                 f"'{second}' without a matching '{first}' for "
-                                f"{correlate}={_corr(tc)!r}", severity)
+                                f"{correlate}={value!r}", severity, index=i, call=tc,
+                                fix=f"record '{first}' with {correlate}={value!r} first")
                     elif not seen_any:
                         return _result(
                             contract_name, False,
-                            f"'{second}' was called before any '{first}'", severity)
+                            f"'{second}' was called before any '{first}'", severity,
+                            index=i, call=tc, fix=f"call '{first}' before '{second}'")
             return _result(contract_name, True,
                            f"every '{second}' was preceded by '{first}'", severity)
 
-        self._contracts.append((contract_name, check))
-        return self
+        return self._register(contract_name, check, "gate", first=first, second=second,
+                              correlate=correlate, where=where_second, severity=severity)
 
     def must_precede(self, first: str, second: str,
                      correlate: Optional[str] = None,
@@ -360,47 +399,59 @@ class ContractSet:
                           correlate: Optional[str] = None,
                           where: Optional[Matcher] = None) -> "ContractSet":
         """Human-in-the-loop gate: `action` may only run after a matching `by`
-        (default 'approve'). Violations decide REQUIRE_APPROVAL, not a hard block.
-        Use `correlate` to tie an approval to a specific target (e.g. a path)."""
+        call (default 'approve'). Violations decide REQUIRE_APPROVAL, not a hard
+        block. Use `correlate` to tie an approval to a specific target (e.g. a
+        path): an approval for /a then does not unlock an action on /b."""
         return self._gate(by, action, correlate, where, Severity.APPROVAL, "requires_approval")
 
     def must_call_at_most(self, tool: str, n: int, where: Optional[Matcher] = None,
                           per_seconds: Optional[float] = None,
                           severity: Severity = Severity.BLOCK) -> "ContractSet":
         """Agent MUST NOT call this tool more than n times — overall, or within
-        any rolling window of `per_seconds` (uses ToolCall.timestamp)."""
+        any rolling window of `per_seconds` (uses ToolCall.timestamp). If any
+        matching call lacks a timestamp, the window can't be computed and the
+        overall count is used instead."""
         self._validate_tool_name(tool)
         if not isinstance(n, int) or n < 0:
             raise ValueError(f"n must be a non-negative integer, got {n!r}")
+        if per_seconds is not None and per_seconds < 0:
+            raise ValueError(f"per_seconds must be >= 0, got {per_seconds!r}")
         win = f", per_seconds={per_seconds}" if per_seconds else ""
-        contract_name = f"must_call_at_most({tool}, n={n}{win})"
+        cond = " [conditional]" if where is not None else ""
+        contract_name = f"must_call_at_most({tool}, n={n}{win}){cond}"
+        fix = f"cap '{tool}' at {n} call(s)" + (f" per {per_seconds}s" if per_seconds else "")
 
         def check(session: AgentSession) -> ContractResult:
-            matches = _matching(session, tool, where)
-            if per_seconds:
-                stamps = sorted(tc.timestamp for tc in matches if tc.timestamp is not None)
-                if matches and len(stamps) == len(matches):
-                    lo = peak = 0
-                    for hi in range(len(stamps)):
-                        while stamps[hi] - stamps[lo] > per_seconds:
-                            lo += 1
-                        peak = max(peak, hi - lo + 1)
-                    if peak > n:
-                        return _result(contract_name, False,
-                                       f"'{tool}' called {peak}x within {per_seconds}s "
-                                       f"(limit {n})", severity)
-                    return _result(contract_name, True,
-                                   f"'{tool}' peak {peak} within {per_seconds}s (limit {n})",
-                                   severity)
-            count = len(matches)
+            hits = _matching(session, tool, where)
+            if per_seconds and hits and all(tc.timestamp is not None for _, tc in hits):
+                stamped = sorted((tc.timestamp, i) for i, tc in hits)
+                lo = peak = 0
+                over_at = None
+                for hi in range(len(stamped)):
+                    while stamped[hi][0] - stamped[lo][0] > per_seconds:
+                        lo += 1
+                    peak = max(peak, hi - lo + 1)
+                    if over_at is None and hi - lo + 1 > n:
+                        over_at = stamped[hi][1]
+                if over_at is not None:
+                    return _result(contract_name, False,
+                                   f"'{tool}' called {peak}x within {per_seconds}s "
+                                   f"(limit {n})", severity, index=over_at,
+                                   call=session.tool_calls[over_at], fix=fix)
+                return _result(contract_name, True,
+                               f"'{tool}' peak {peak} within {per_seconds}s (limit {n})",
+                               severity)
+            count = len(hits)
             if count <= n:
                 return _result(contract_name, True,
                                f"'{tool}' called {count} time(s) (limit: {n})", severity)
+            idx, call = hits[n]  # the first call over the limit
             return _result(contract_name, False,
-                           f"'{tool}' called {count} time(s), exceeds limit of {n}", severity)
+                           f"'{tool}' called {count} time(s), exceeds limit of {n}",
+                           severity, index=idx, call=call, fix=fix)
 
-        self._contracts.append((contract_name, check))
-        return self
+        return self._register(contract_name, check, "must_call_at_most", tool=tool, n=n,
+                              where=where, per_seconds=per_seconds, severity=severity)
 
     def must_call_at_least(self, tool: str, n: int) -> "ContractSet":
         """Agent MUST call this tool at least n times."""
@@ -412,55 +463,52 @@ class ContractSet:
         def check(session: AgentSession) -> ContractResult:
             count = len(session.calls(tool))
             if count >= n:
-                return ContractResult(
-                    contract_name, Verdict.PASS,
-                    f"'{tool}' called {count} time(s) (minimum: {n})"
-                )
-            return ContractResult(
-                contract_name, Verdict.FAIL,
-                f"'{tool}' called only {count} time(s), need at least {n}"
-            )
+                return _result(contract_name, True,
+                               f"'{tool}' called {count} time(s) (minimum: {n})")
+            return _result(contract_name, False,
+                           f"'{tool}' called only {count} time(s), need at least {n}")
 
-        self._contracts.append((contract_name, check))
-        return self
+        return self._register(contract_name, check, "must_call_at_least", tool=tool, n=n)
 
     def must_not_call_after(self, forbidden: str, trigger: str) -> "ContractSet":
         """
         Once 'trigger' is called, 'forbidden' must not be called again.
         Useful for: "after generate_report is called, don't call search again."
         """
+        self._validate_tool_name(forbidden, "forbidden")
+        self._validate_tool_name(trigger, "trigger")
         contract_name = f"must_not_call_after({forbidden}, trigger={trigger})"
 
         def check(session: AgentSession) -> ContractResult:
             trigger_idx = session.index_of_first(trigger)
             if trigger_idx is None:
-                return ContractResult(
-                    contract_name, Verdict.PASS,
-                    f"trigger '{trigger}' never called — constraint vacuously satisfied"
-                )
-            # Find any call to 'forbidden' after the trigger
+                return _result(contract_name, True,
+                               f"trigger '{trigger}' never called — constraint vacuously satisfied")
             violations = [
-                tc for i, tc in enumerate(session.tool_calls)
+                (i, tc) for i, tc in enumerate(session.tool_calls)
                 if tc.name == forbidden and i > trigger_idx
             ]
             if not violations:
-                return ContractResult(
-                    contract_name, Verdict.PASS,
-                    f"'{forbidden}' correctly not called after '{trigger}'"
-                )
-            return ContractResult(
-                contract_name, Verdict.FAIL,
-                f"'{forbidden}' called {len(violations)} time(s) after '{trigger}'"
-            )
+                return _result(contract_name, True,
+                               f"'{forbidden}' correctly not called after '{trigger}'")
+            idx, call = violations[0]
+            return _result(contract_name, False,
+                           f"'{forbidden}' called {len(violations)} time(s) after '{trigger}'",
+                           index=idx, call=call,
+                           fix=f"do not call '{forbidden}' once '{trigger}' has run")
 
-        self._contracts.append((contract_name, check))
-        return self
+        return self._register(contract_name, check, "never_after", forbidden=forbidden,
+                              trigger=trigger, severity=Severity.BLOCK)
 
     def must_call_in_sequence(self, *tools: str) -> "ContractSet":
         """
-        All listed tools must be called and must appear in this exact relative order.
-        Other tools may appear between them.
+        All listed tools must be called and must appear in this exact relative order
+        (by first occurrence). Other tools may appear between them.
         """
+        if not tools:
+            raise ValueError("must_call_in_sequence needs at least one tool")
+        for t in tools:
+            self._validate_tool_name(t)
         contract_name = f"must_call_in_sequence({', '.join(tools)})"
 
         def check(session: AgentSession) -> ContractResult:
@@ -468,130 +516,116 @@ class ContractSet:
             for tool in tools:
                 idx = session.index_of_first(tool)
                 if idx is None:
-                    return ContractResult(
-                        contract_name, Verdict.FAIL,
-                        f"'{tool}' was never called (required in sequence: {list(tools)})"
-                    )
+                    return _result(contract_name, False,
+                                   f"'{tool}' was never called (required in sequence: {list(tools)})")
                 indices.append((tool, idx))
 
-            # Check they appear in strictly increasing order
             for i in range(1, len(indices)):
                 prev_tool, prev_idx = indices[i - 1]
                 curr_tool, curr_idx = indices[i]
                 if prev_idx >= curr_idx:
-                    return ContractResult(
-                        contract_name, Verdict.FAIL,
-                        f"'{curr_tool}' (step {curr_idx}) did not follow '{prev_tool}' (step {prev_idx})"
-                    )
+                    return _result(
+                        contract_name, False,
+                        f"'{curr_tool}' (step {curr_idx}) did not follow '{prev_tool}' (step {prev_idx})",
+                        index=curr_idx, call=session.tool_calls[curr_idx])
 
             order_str = " → ".join(f"{t}[{i}]" for t, i in indices)
-            return ContractResult(
-                contract_name, Verdict.PASS,
-                f"Sequence correct: {order_str}"
-            )
+            return _result(contract_name, True, f"Sequence correct: {order_str}")
 
-        self._contracts.append((contract_name, check))
-        return self
+        return self._register(contract_name, check, "must_call_in_sequence", tools=tools)
 
     def must_call_exactly(self, tool: str, n: int) -> "ContractSet":
         """Agent MUST call this tool EXACTLY n times — not more, not less."""
+        self._validate_tool_name(tool)
+        if not isinstance(n, int) or n < 0:
+            raise ValueError(f"n must be a non-negative integer, got {n!r}")
         contract_name = f"must_call_exactly({tool}, n={n})"
 
         def check(session: AgentSession) -> ContractResult:
             count = len(session.calls(tool))
             if count == n:
-                return ContractResult(
-                    contract_name, Verdict.PASS,
-                    f"'{tool}' called exactly {n} time(s) as required"
-                )
+                return _result(contract_name, True,
+                               f"'{tool}' called exactly {n} time(s) as required")
             direction = "too many" if count > n else "too few"
-            return ContractResult(
-                contract_name, Verdict.FAIL,
-                f"'{tool}' called {count} time(s), expected exactly {n} ({direction} calls)"
-            )
+            return _result(contract_name, False,
+                           f"'{tool}' called {count} time(s), expected exactly {n} ({direction} calls)")
 
-        self._contracts.append((contract_name, check))
-        return self
+        return self._register(contract_name, check, "must_call_exactly", tool=tool, n=n)
 
     def must_call_with_arg(self, tool: str, arg_key: str, arg_value: object) -> "ContractSet":
         """
         At least one call to 'tool' must include arg_key=arg_value in its args.
         Useful for: "search must be called with source='verified' at least once."
         """
+        self._validate_tool_name(tool)
         contract_name = f"must_call_with_arg({tool}, {arg_key}={arg_value!r})"
 
         def check(session: AgentSession) -> ContractResult:
-            matching = [
-                tc for tc in session.calls(tool)
-                if tc.args.get(arg_key) == arg_value
-            ]
-            if matching:
-                return ContractResult(
-                    contract_name, Verdict.PASS,
-                    f"'{tool}' called with {arg_key}={arg_value!r} ({len(matching)} time(s))"
-                )
             all_calls = session.calls(tool)
+            matching = [tc for tc in all_calls if _corr_value(tc, arg_key) == arg_value]
+            if matching:
+                return _result(contract_name, True,
+                               f"'{tool}' called with {arg_key}={arg_value!r} ({len(matching)} time(s))")
             if not all_calls:
-                return ContractResult(
-                    contract_name, Verdict.FAIL,
-                    f"'{tool}' was never called"
-                )
-            seen_values = [tc.args.get(arg_key, "<missing>") for tc in all_calls]
-            return ContractResult(
-                contract_name, Verdict.FAIL,
-                f"'{tool}' called {len(all_calls)} time(s) but never with {arg_key}={arg_value!r}. "
-                f"Seen values: {seen_values}"
-            )
+                return _result(contract_name, False, f"'{tool}' was never called")
+            seen_values = [(tc.args or {}).get(arg_key, "<missing>") for tc in all_calls]
+            return _result(contract_name, False,
+                           f"'{tool}' called {len(all_calls)} time(s) but never with "
+                           f"{arg_key}={arg_value!r}. Seen values: {seen_values}")
 
-        self._contracts.append((contract_name, check))
-        return self
+        return self._register(contract_name, check, "must_call_with_arg",
+                              tool=tool, key=arg_key, value=arg_value)
 
     # ------------------------------------------------------------------
-    # Temporal operators (v0.4) — constrain WHEN things happen, not just whether.
-    # Grounded in 2026 temporal-constraint research for LLM agents.
+    # Temporal operators — constrain WHEN things happen, not just whether.
     # ------------------------------------------------------------------
 
     def within_steps(self, first: str, second: str, n: int,
                      severity: Severity = Severity.BLOCK) -> "ContractSet":
-        """If `first` happens, `second` must follow within `n` steps. Catches
-        'you searched but never summarized soon after'. Vacuous if `first` absent."""
+        """Every `first` must be followed by a `second` within the next `n` calls.
+        Vacuous if `first` never happens. On a session that is still running, a
+        recent `first` whose window hasn't elapsed yet also counts as unmet."""
+        self._validate_tool_name(first, "first")
+        self._validate_tool_name(second, "second")
+        if not isinstance(n, int) or n < 1:
+            raise ValueError(f"n must be a positive integer, got {n!r}")
         contract_name = f"within_steps({first}, {second}, n={n})"
 
         def check(session: AgentSession) -> ContractResult:
             names = session.call_names()
             for i, nm in enumerate(names):
-                if nm == first:
-                    window = names[i + 1: i + 1 + n]
-                    if second not in window:
-                        return ContractResult(
-                            contract_name, Verdict.FAIL,
-                            f"'{second}' did not follow '{first}' within {n} steps",
-                            severity=severity, offending_index=i,
-                            fix=f"call '{second}' within {n} steps of '{first}'")
-            return ContractResult(contract_name, Verdict.PASS,
-                                  f"every '{first}' was followed by '{second}' within {n}",
-                                  severity=severity)
+                if nm == first and second not in names[i + 1: i + 1 + n]:
+                    return _result(
+                        contract_name, False,
+                        f"'{second}' did not follow '{first}' within {n} steps",
+                        severity, index=i, call=session.tool_calls[i],
+                        fix=f"call '{second}' within {n} steps of '{first}'")
+            return _result(contract_name, True,
+                           f"every '{first}' was followed by '{second}' within {n}", severity)
 
-        self._contracts.append((contract_name, check))
-        return self
+        return self._register(contract_name, check, "within_steps",
+                              first=first, second=second, n=n, severity=severity)
 
     def eventually(self, tool: str, severity: Severity = Severity.WARN) -> "ContractSet":
-        """The run must EVENTUALLY call `tool` (liveness). Default WARN — it can
-        only fail a finished session, so it's advisory mid-run."""
+        """The run must EVENTUALLY call `tool` (liveness). Default WARN, because
+        it can only be judged on a finished session."""
+        self._validate_tool_name(tool)
         contract_name = f"eventually({tool})"
 
         def check(session: AgentSession) -> ContractResult:
-            ok = bool(session.calls(tool))
+            ok = any(tc.name == tool for tc in session.tool_calls)
             return _result(contract_name, ok,
                            f"'{tool}' {'was' if ok else 'was never'} called", severity)
 
-        self._contracts.append((contract_name, check))
-        return self
+        return self._register(contract_name, check, "must_call",
+                              tool=tool, where=None, severity=severity)
 
     def never_after(self, forbidden: str, trigger: str,
                     severity: Severity = Severity.BLOCK) -> "ContractSet":
-        """Once `trigger` happens, `forbidden` must never happen again. (Like
-        must_not_call_after but carries severity + precise offending index.)"""
+        """Once `trigger` happens, `forbidden` must never happen again. Same rule
+        as must_not_call_after, with a configurable severity."""
+        self._validate_tool_name(forbidden, "forbidden")
+        self._validate_tool_name(trigger, "trigger")
         contract_name = f"never_after({forbidden}, {trigger})"
 
         def check(session: AgentSession) -> ContractResult:
@@ -601,18 +635,17 @@ class ContractSet:
                                f"'{trigger}' never fired — vacuous", severity)
             for i, tc in enumerate(session.tool_calls):
                 if i > t_idx and tc.name == forbidden:
-                    return ContractResult(
-                        contract_name, Verdict.FAIL,
-                        f"'{forbidden}' called after '{trigger}'", severity=severity,
-                        offending_index=i, offending_args=tc.args,
-                        fix=f"do not call '{forbidden}' once '{trigger}' has run")
+                    return _result(contract_name, False,
+                                   f"'{forbidden}' called after '{trigger}'", severity,
+                                   index=i, call=tc,
+                                   fix=f"do not call '{forbidden}' once '{trigger}' has run")
             return _result(contract_name, True,
                            f"'{forbidden}' not called after '{trigger}'", severity)
 
-        self._contracts.append((contract_name, check))
-        return self
+        return self._register(contract_name, check, "never_after", forbidden=forbidden,
+                              trigger=trigger, severity=severity)
 
-    def add(self, contract_name: str, checker) -> "ContractSet":
+    def add(self, contract_name: str, checker: Checker) -> "ContractSet":
         """Append a custom (name, checker_fn) contract. checker_fn: (session)->ContractResult."""
         self._contracts.append((contract_name, checker))
         return self
@@ -626,34 +659,36 @@ class ContractSet:
     # Execution
     # ------------------------------------------------------------------
 
-    def on_event(self, callback) -> "ContractSet":
-        """Register a telemetry sink. `callback(event: dict)` fires once per
-        VIOLATION on each check — an OpenTelemetry-style span you can ship to your
-        observability stack (2026 guardrail best practice: every trigger is an
-        event). Returns self for chaining."""
+    def on_event(self, callback: Callable[[dict], Any]) -> "ContractSet":
+        """Register a telemetry sink. `callback(event: dict)` is called once per
+        FAILED contract on every check (keys: spec, contract, severity, message,
+        offending_index). Exceptions raised by the sink are swallowed so
+        telemetry can never break enforcement. Returns self for chaining."""
         self._on_event = callback
         return self
 
+    def _emit(self, results: list[ContractResult]) -> None:
+        sink = self._on_event
+        if sink is None:
+            return
+        for r in results:
+            if r.verdict == Verdict.FAIL:
+                try:
+                    sink({"spec": self.name, "contract": r.contract_name,
+                          "severity": r.severity.value, "message": r.message,
+                          "offending_index": r.offending_index})
+                except Exception:
+                    pass  # telemetry must never break enforcement
+
     def check(self, session: AgentSession) -> ContractReport:
-        """Run all contracts against this session. Returns a full report. Emits a
-        telemetry event per violation if a sink was registered via on_event()."""
+        """Run all contracts against this session. Returns a full report."""
         results = [checker(session) for _, checker in self._contracts]
-        sink = getattr(self, "_on_event", None)
-        if sink:
-            for r in results:
-                if r.verdict == Verdict.FAIL:
-                    try:
-                        sink({"spec": self.name, "contract": r.contract_name,
-                              "severity": r.severity.value, "message": r.message,
-                              "offending_index": r.offending_index})
-                    except Exception:
-                        pass  # telemetry must never break enforcement
+        self._emit(results)
         return ContractReport(spec_name=self.name, results=results)
 
     def check_all(self, sessions: list[AgentSession]) -> list[ContractReport]:
         """
         Run contracts against multiple sessions (parameterized testing).
         Returns one ContractReport per session.
-        Use with pytest.mark.parametrize for scenario coverage.
         """
         return [self.check(session) for session in sessions]

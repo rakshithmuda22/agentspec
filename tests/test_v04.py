@@ -3,7 +3,7 @@ temporal operators, telemetry hook."""
 import random
 
 from agentspec import ContractSet, GuardedSession, matchers as m
-from agentspec.contracts import AgentSession, ToolCall, Verdict, Severity, Decision
+from agentspec.contracts import AgentSession, ToolCall, Verdict, Decision
 from agentspec.incremental import FastGuard
 
 
