@@ -1,36 +1,41 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-agentspec"
-version = "0.4.1"
-description = "pytest-style behavioral contracts for LLM agent tool-call sequences"
+version = "0.3.0"
+description = "Deterministic, pytest-style contracts for LLM agent tool calls: order, budgets, forbidden tools, approval gates"
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.9"
 authors = [
     {name = "Sai Rakshith Muda", email = "rakshithmuda@gmail.com"},
 ]
-keywords = ["llm", "agents", "testing", "contracts", "pytest", "behavioral-testing", "ai-agents"]
+keywords = ["llm", "agents", "testing", "contracts", "pytest", "guardrails", "tool-calling", "ai-agents"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Framework :: Pytest",
     "Topic :: Software Development :: Testing",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = []
 
 [project.optional-dependencies]
+# Only needed for agentspec.recorder.run_agent_live (calls the Claude API).
+anthropic = ["anthropic>=0.40"]
 dev = [
     "pytest>=7.0",
-    "anthropic>=0.20.0",
+    "pytest-benchmark>=4.0",
+    "pyflakes>=3.0",
 ]
 
 [project.urls]

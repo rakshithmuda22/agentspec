@@ -374,3 +374,11 @@ class TestAgentSession:
     def test_index_of_first_returns_first_occurrence(self):
         session = make_session("a", "b", "a", "a")
         assert session.index_of_first("a") == 0
+
+
+def test_package_version_matches_pyproject():
+    import re
+    from pathlib import Path
+    import agentspec
+    pyproject = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text()
+    assert re.search(r'^version = "([^"]+)"', pyproject, re.M).group(1) == agentspec.__version__

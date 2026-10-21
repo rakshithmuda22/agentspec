@@ -1,19 +1,11 @@
-# AgentSpec CI — runs on every push and pull request
-# All 87 contract tests must pass before merge (incl. adapter + case study)
-#
-# What this validates:
-#   - All structural contract assertions are deterministic (no flakiness)
-#   - No API calls in tests (mock mode only)
-#   - Security: no secrets in staged files
-#
-# For live integration tests (real Claude API), use the separate
-# integration-tests.yml workflow with secrets.ANTHROPIC_API_KEY.
-
+# AgentSpec CI — runs on every push and pull request.
+# Everything is offline: contracts are checked against in-repo fixtures,
+# no API keys and no network calls are needed.
 name: AgentSpec Tests
 
 on:
   push:
-    branches: [main, dev]
+    branches: [main]
   pull_request:
     branches: [main]
 
@@ -21,83 +13,64 @@ jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10", "3.11", "3.12"]
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
-      - name: Cache pip
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ hashFiles('requirements.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-
-
-      - name: Install dependencies
+      - name: Install package + dev tools
         run: |
           python -m pip install --upgrade pip
-          pip install -e .
-          pip install pytest
+          pip install -e ".[dev]"
 
-      - name: Security check — no secrets in code
+      - name: No hardcoded secrets
         run: |
-          # Fail if any hardcoded API keys or secrets are found
           if grep -rE "(api_key|secret|password|token)\s*=\s*['\"][a-zA-Z0-9_\-]{20,}" \
               --include="*.py" --exclude-dir=".git" .; then
-            echo "ERROR: Hardcoded secret detected. Aborting."
+            echo "ERROR: Hardcoded secret detected."
             exit 1
           fi
-          echo "Security check passed."
-
-      - name: Verify .env is not committed
-        run: |
           if git ls-files | grep -E "^\.env$"; then
-            echo "ERROR: .env file is tracked by git. Remove it immediately."
+            echo "ERROR: .env is tracked by git."
             exit 1
           fi
-          echo ".env check passed."
 
-      - name: Run tests (mock mode — no API key required)
-        env:
-          AGENTSPEC_MODE: mock
+      - name: Lint (pyflakes)
+        run: python -m pyflakes agentspec/ tests/ demo/ examples/ benchmarks/
+
+      - name: Tests + case study
+        run: python -m pytest tests/ examples/ -q
+
+      - name: Demos (smoke test)
         run: |
-          python -m pytest tests/ -v --tb=short
+          python demo/demo.py > /dev/null
+          python examples/why_agentspec.py > /dev/null
 
-      - name: Run demo (smoke test)
-        env:
-          AGENTSPEC_MODE: mock
-        run: |
-          python demo/demo.py
+      - name: Stress tests
+        run: python -m pytest benchmarks/test_stress.py -q
 
-      - name: Run example case study (real contracts against recorded sessions)
-        run: pytest examples/ -v
-
-      - name: Check test count (regression guard)
-        run: |
-          COUNT=$(python -m pytest tests/ examples/ --collect-only -q 2>&1 | tail -1 | grep -oE "^[0-9]+")
-          echo "Test count: $COUNT"
-          if [ -z "$COUNT" ] || [ "$COUNT" -lt 85 ]; then
-            echo "WARNING: Expected at least 85 tests, found ${COUNT:-0}."
-          fi
-
-  lint:
+  package:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-      - name: Install lint tools
-        run: pip install pyflakes
-      - name: Run pyflakes (syntax check)
+          python-version: "3.12"
+      - name: Build sdist + wheel
         run: |
-          python -m pyflakes agentspec/ tests/ demo/
-          echo "Syntax check passed."
+          python -m pip install --upgrade pip build twine
+          python -m build
+          python -m twine check dist/*
+      - name: Install the wheel in a clean venv and import it
+        run: |
+          python -m venv /tmp/wheel-venv
+          /tmp/wheel-venv/bin/pip install dist/*.whl
+          cd /tmp && /tmp/wheel-venv/bin/python -c "import agentspec, agentspec.adapters, agentspec.packs; print('llm-agentspec', agentspec.__version__)"
