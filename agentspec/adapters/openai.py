@@ -14,17 +14,21 @@ OpenAI shape (the part we care about):
     }
 
 Two entry points, mirroring the Anthropic adapter:
-  from_openai_response(resp)   — one ChatCompletion (its choices' tool_calls)
+  from_openai_response(resp)   — one ChatCompletion (its choices' tool_calls),
+                                 or one Responses API response (its
+                                 `function_call` output items)
   from_openai_messages(msgs)   — a full conversation; every assistant turn's
-                                 tool_calls in order (a multi-turn tool-use loop)
+                                 tool_calls in order (a multi-turn tool-use loop).
+                                 Responses API `function_call` items in the
+                                 list are picked up too.
 
 Example:
     from openai import OpenAI
     from agentspec import ContractSet
     from agentspec.adapters.openai import from_openai_response
 
-    resp = OpenAI().chat.completions.create(model="gpt-5.3", tools=[...],
-                                            messages=[{"role":"user","content":"..."}])
+    resp = OpenAI().chat.completions.create(model=MODEL, tools=[...],
+                                            messages=[{"role": "user", "content": "..."}])
     session = from_openai_response(resp)
     ContractSet("agent").must_call("search").must_not_call("delete").check(session).assert_all_pass()
 """
@@ -80,11 +84,27 @@ def _tool_calls_from_message(message: Any) -> list[ToolCall]:
     return out
 
 
+def _function_call_item(item: Any) -> list[ToolCall]:
+    """A Responses API output item of type 'function_call' → [ToolCall]."""
+    it = _coerce(item)
+    if not isinstance(it, dict) or it.get("type") != "function_call":
+        return []
+    name = it.get("name")
+    if not isinstance(name, str) or not name:
+        return []
+    return [ToolCall(name=name, args=_parse_args(it.get("arguments")))]
+
+
 def from_openai_response(response: Any, spec_name: str = "agent") -> AgentSession:
-    """Convert one ChatCompletion response into an AgentSession — every tool_call
-    in every choice's assistant message, in order."""
+    """Convert one ChatCompletion (every tool_call in every choice, in order) or
+    one Responses API response (every `function_call` output item, in order)
+    into an AgentSession."""
     resp = _coerce(response)
     calls: list[ToolCall] = []
+    if isinstance(resp, dict) and isinstance(resp.get("output"), list):
+        for item in resp["output"]:
+            calls.extend(_function_call_item(item))
+        return AgentSession(tool_calls=calls, metadata={"adapter": "openai", "spec": spec_name})
     choices = resp.get("choices", []) if isinstance(resp, dict) else []
     for ch in choices:
         c = _coerce(ch)
@@ -100,6 +120,9 @@ def from_openai_messages(messages: Iterable[Any], spec_name: str = "agent") -> A
     calls: list[ToolCall] = []
     for msg in messages:
         m = _coerce(msg)
+        if isinstance(m, dict) and m.get("type") == "function_call":
+            calls.extend(_function_call_item(m))
+            continue
         role = m.get("role") if isinstance(m, dict) else getattr(m, "role", None)
         if role == "assistant":
             calls.extend(_tool_calls_from_message(m))

@@ -199,3 +199,44 @@ def test_contract_catches_bad_adapter_output():
     report = spec.check(from_anthropic_response(response))
     assert report.failed == 1
     assert report.passed == 0
+
+
+# ── server-side and MCP tool calls ─────────────────────────────────
+
+
+def _server_response() -> dict:
+    return {
+        "role": "assistant",
+        "content": [
+            _text("Let me look that up."),
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+             "input": {"query": "refund policy"}},
+            {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []},
+            {"type": "mcp_tool_use", "id": "mcptoolu_1", "name": "lookup_order",
+             "server_name": "orders", "input": {"order_id": "5582"}},
+            _tool("process_refund", {"order_id": "5582"}, "toolu_2"),
+        ],
+    }
+
+
+def test_server_and_mcp_tool_calls_are_captured_in_order():
+    session = from_anthropic_response(_server_response(), spec_name="refunds")
+    assert session.call_names() == ["web_search", "lookup_order", "process_refund"]
+    assert session.calls("web_search")[0].args == {"query": "refund policy"}
+    assert session.metadata == {"adapter": "anthropic", "spec": "refunds"}
+
+
+def test_include_server_tools_false_keeps_only_client_tools():
+    session = from_anthropic_response(_server_response(), include_server_tools=False)
+    assert session.call_names() == ["process_refund"]
+
+
+def test_budget_contract_counts_server_tool_calls():
+    response = {"role": "assistant", "content": [
+        {"type": "server_tool_use", "id": f"s{i}", "name": "web_search", "input": {"query": str(i)}}
+        for i in range(4)
+    ]}
+    report = ContractSet("search_budget").must_call_at_most("web_search", n=3).check(
+        from_anthropic_response(response))
+    assert report.overall.value == "FAIL"
+    assert report.results[0].offending_index == 3

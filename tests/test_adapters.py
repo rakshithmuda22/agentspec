@@ -56,16 +56,62 @@ def test_otel_tool_spans_ordered_by_start():
     spans = [
         {"name": "summarize", "start_time": 200,
          "attributes": {"openinference.span.kind": "TOOL", "tool.name": "summarize",
-                        "tool.parameters": "{}"}},
+                        "input.value": "{}"}},
         {"name": "search", "start_time": 100,
          "attributes": {"openinference.span.kind": "TOOL", "tool.name": "search",
-                        "tool.parameters": '{"q": "x"}'}},
+                        "input.value": '{"q": "x"}', "output.value": "3 hits",
+                        # the tool's parameter SCHEMA, not the call's args
+                        "tool.parameters": '{"q": {"type": "string"}}'}},
         {"name": "llm-call", "start_time": 50,
          "attributes": {"openinference.span.kind": "LLM"}},  # not a tool → ignored
     ]
     s = from_otel_spans(spans)
     assert s.call_names() == ["search", "summarize"]  # ordered by start_time
-    assert s.calls("search")[0].args == {"q": "x"}
+    assert s.calls("search")[0].args == {"q": "x"}  # from input.value, not the schema
+    assert s.calls("search")[0].result == "3 hits"
+
+
+def test_otel_genai_semconv_execute_tool_spans():
+    spans = [
+        {"name": "chat claude-sonnet-5-5", "start_time": 1,
+         "attributes": {"gen_ai.operation.name": "chat"}},
+        {"name": "execute_tool refund", "start_time": 3,
+         "attributes": {"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "refund",
+                        "gen_ai.tool.call.arguments": {"order_id": "5582", "amount": 240},
+                        "gen_ai.tool.call.result": {"ok": True}}},
+        {"name": "execute_tool lookup_order", "start_time": 2,
+         "attributes": {"gen_ai.operation.name": "execute_tool",
+                        "gen_ai.tool.name": "lookup_order",
+                        "gen_ai.tool.call.arguments": '{"order_id": "5582"}'}},
+    ]
+    s = from_otel_spans(spans)
+    assert s.call_names() == ["lookup_order", "refund"]
+    assert s.calls("refund")[0].args == {"order_id": "5582", "amount": 240}
+    assert s.calls("refund")[0].result == '{"ok": true}'
+
+
+def test_otel_explicit_non_tool_kind_is_ignored_even_with_tool_name():
+    spans = [{"name": "agent", "attributes": {"openinference.span.kind": "AGENT",
+                                               "tool.name": "planner"}}]
+    assert from_otel_spans(spans).call_names() == []
+
+
+def test_openai_responses_api_function_calls():
+    resp = {"object": "response", "output": [
+        {"type": "reasoning", "summary": []},
+        {"type": "function_call", "call_id": "c1", "name": "lookup_order",
+         "arguments": '{"order_id": "5582"}'},
+        {"type": "message", "role": "assistant", "content": []},
+        {"type": "function_call", "call_id": "c2", "name": "process_refund",
+         "arguments": '{"amount": 240}'},
+    ]}
+    s = from_openai_response(resp)
+    assert s.call_names() == ["lookup_order", "process_refund"]
+    assert s.calls("process_refund")[0].args == {"amount": 240}
+
+    items = [{"role": "user", "content": "refund 5582"}] + resp["output"] + [
+        {"type": "function_call_output", "call_id": "c2", "output": "ok"}]
+    assert from_openai_messages(items).call_names() == ["lookup_order", "process_refund"]
 
 
 def test_otel_ignores_non_tool_spans():

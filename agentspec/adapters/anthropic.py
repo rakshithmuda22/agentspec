@@ -13,8 +13,13 @@ Two entry points:
 2. `from_anthropic_messages(messages)` — a full conversation list of
    `{"role": "assistant", "content": [...]}` dicts, such as what you'd
    send back through `client.messages.create(messages=...)` during a
-   tool-use loop. Every `tool_use` block across every assistant turn
-   is captured in order.
+   tool-use loop. Every tool call across every assistant turn is captured
+   in order.
+
+A "tool call" is any `tool_use` block (your own tools), `server_tool_use`
+block (Anthropic-hosted tools such as web_search / code_execution) or
+`mcp_tool_use` block (MCP connector). Pass `include_server_tools=False` to
+keep only your own `tool_use` calls.
 
 Example:
     from anthropic import Anthropic
@@ -23,7 +28,7 @@ Example:
 
     client = Anthropic()
     resp = client.messages.create(
-        model="claude-sonnet-4-5",
+        model="claude-sonnet-5-5",
         max_tokens=1024,
         tools=[...],
         messages=[{"role": "user", "content": "find docs about X"}],
@@ -72,11 +77,16 @@ def _iter_content_blocks(message: Any) -> Iterable[dict]:
             yield b
 
 
-def _extract_tool_uses(message: Any) -> list[ToolCall]:
-    """Pull every tool_use block out of a Message in order."""
+_CLIENT_TOOL_TYPES = ("tool_use",)
+_ALL_TOOL_TYPES = ("tool_use", "server_tool_use", "mcp_tool_use")
+
+
+def _extract_tool_uses(message: Any, include_server_tools: bool = True) -> list[ToolCall]:
+    """Pull every tool-call block out of a Message in order."""
+    kinds = _ALL_TOOL_TYPES if include_server_tools else _CLIENT_TOOL_TYPES
     calls: list[ToolCall] = []
     for block in _iter_content_blocks(message):
-        if block.get("type") != "tool_use":
+        if block.get("type") not in kinds:
             continue
         name = block.get("name")
         if not isinstance(name, str) or not name:
@@ -88,23 +98,28 @@ def _extract_tool_uses(message: Any) -> list[ToolCall]:
     return calls
 
 
-def from_anthropic_response(response: Any, spec_name: str = "agent") -> AgentSession:
+def from_anthropic_response(response: Any, spec_name: str = "agent",
+                            include_server_tools: bool = True) -> AgentSession:
     """Convert a single Anthropic `Message` response into an AgentSession.
 
     Args:
         response: A `Message` object from `client.messages.create(...)`, or
             its `model_dump()` dict. Supports both the live SDK and recorded
             JSON fixtures.
-        spec_name: Name tag applied to the session for reporting.
+        spec_name: Name tag stored in `session.metadata["spec"]`.
+        include_server_tools: Also capture `server_tool_use` / `mcp_tool_use`
+            blocks (default True).
 
     Returns:
-        An `AgentSession` with one `ToolCall` per `tool_use` block found in
+        An `AgentSession` with one `ToolCall` per tool-call block found in
         `response.content`, preserving order.
     """
-    return AgentSession(tool_calls=_extract_tool_uses(response))
+    return AgentSession(tool_calls=_extract_tool_uses(response, include_server_tools),
+                        metadata={"adapter": "anthropic", "spec": spec_name})
 
 
-def from_anthropic_messages(messages: Iterable[Any], spec_name: str = "agent") -> AgentSession:
+def from_anthropic_messages(messages: Iterable[Any], spec_name: str = "agent",
+                            include_server_tools: bool = True) -> AgentSession:
     """Convert a full conversation history into an AgentSession.
 
     Used when you're running a multi-turn tool-use loop and want to capture
@@ -113,10 +128,12 @@ def from_anthropic_messages(messages: Iterable[Any], spec_name: str = "agent") -
     Args:
         messages: An iterable of message dicts. Non-assistant messages (and
             assistant messages without tool_use blocks) are ignored.
-        spec_name: Name tag applied to the session for reporting.
+        spec_name: Name tag stored in `session.metadata["spec"]`.
+        include_server_tools: Also capture `server_tool_use` / `mcp_tool_use`
+            blocks (default True).
 
     Returns:
-        An `AgentSession` containing every `tool_use` block in chronological
+        An `AgentSession` containing every tool call in chronological
         order across all assistant messages.
     """
     calls: list[ToolCall] = []
@@ -125,5 +142,5 @@ def from_anthropic_messages(messages: Iterable[Any], spec_name: str = "agent") -
         role = m.get("role") if isinstance(m, dict) else getattr(m, "role", None)
         if role != "assistant":
             continue
-        calls.extend(_extract_tool_uses(m))
-    return AgentSession(tool_calls=calls)
+        calls.extend(_extract_tool_uses(m, include_server_tools))
+    return AgentSession(tool_calls=calls, metadata={"adapter": "anthropic", "spec": spec_name})

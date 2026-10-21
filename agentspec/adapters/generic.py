@@ -8,12 +8,16 @@ Two ways in for "everything else":
    any framework (LangChain, LlamaIndex, CrewAI, a homegrown loop) by logging
    your tool calls as dicts. Zero coupling.
 
-2. from_otel_spans(spans) — OpenTelemetry / OpenInference spans. Production
-   agents increasingly emit these (the emerging trace standard), so you can run
-   AgentSpec contracts against RECORDED PRODUCTION TRACES, not just test runs.
-   We read tool/function spans by the OpenInference semantic conventions
-   (span kind TOOL, attributes tool.name / tool.parameters / input.value), with
-   sensible fallbacks for common variants.
+2. from_otel_spans(spans) — OpenTelemetry spans, so you can run contracts
+   against RECORDED PRODUCTION TRACES, not just test runs. Two conventions
+   are understood:
+     * OpenTelemetry GenAI semantic conventions: `gen_ai.operation.name` =
+       "execute_tool", `gen_ai.tool.name`, `gen_ai.tool.call.arguments`,
+       `gen_ai.tool.call.result`
+     * OpenInference (Arize/Phoenix): `openinference.span.kind` = "TOOL",
+       `tool.name`, arguments in `input.value`, result in `output.value`
+   (`tool.parameters` is deliberately ignored: in OpenInference it is the
+   tool's parameter *schema*, not the arguments of the call.)
 
 No otel dependency — works on span dicts or any object exposing .name/.attributes.
 """
@@ -71,28 +75,38 @@ def _span_attr(span: Any, *keys: str) -> Any:
     return None
 
 
+_NAME_KEYS = ("gen_ai.tool.name", "tool.name", "tool_name")
+_ARG_KEYS = ("gen_ai.tool.call.arguments", "input.value", "tool_call.function.arguments",
+             "tool.arguments")
+_RESULT_KEYS = ("gen_ai.tool.call.result", "output.value", "tool.result")
+
+
 def _is_tool_span(span: Any) -> bool:
-    kind = _span_attr(span, "openinference.span.kind", "span.kind", "openinference_span_kind")
-    if isinstance(kind, str) and kind.upper() == "TOOL":
+    if _span_attr(span, "gen_ai.operation.name") == "execute_tool":
         return True
-    # fallback: has a tool name attribute
-    return _span_attr(span, "tool.name", "tool_name") is not None
+    kind = _span_attr(span, "openinference.span.kind", "span.kind", "openinference_span_kind")
+    if isinstance(kind, str):
+        return kind.upper() == "TOOL"
+    # no span kind recorded: treat it as a tool span if it names a tool
+    return _span_attr(span, *_NAME_KEYS) is not None
 
 
 def from_otel_spans(spans: Iterable[Any], spec_name: str = "agent") -> AgentSession:
-    """Convert OpenTelemetry / OpenInference spans into an AgentSession. Only TOOL
-    spans become ToolCalls; ordered by start time when available."""
+    """Convert OpenTelemetry (GenAI semconv) or OpenInference spans into an
+    AgentSession. Only tool-execution spans become ToolCalls; they are ordered
+    by `start_time` when present (spans without one keep their input order,
+    after the timed ones)."""
     rows = []
     for sp in spans:
         if not _is_tool_span(sp):
             continue
-        name = _span_attr(sp, "tool.name", "tool_name", "name")
+        name = _span_attr(sp, *_NAME_KEYS)
         if not isinstance(name, str) or not name:
             # span objects often carry .name directly
             name = getattr(sp, "name", None) if not isinstance(sp, dict) else sp.get("name")
         if not isinstance(name, str) or not name:
             continue
-        raw_args = _span_attr(sp, "tool.parameters", "input.value", "tool.arguments", "input")
+        raw_args = _span_attr(sp, *_ARG_KEYS)
         args: dict = {}
         if isinstance(raw_args, dict):
             args = raw_args
@@ -102,10 +116,14 @@ def from_otel_spans(spans: Iterable[Any], spec_name: str = "agent") -> AgentSess
                 args = p if isinstance(p, dict) else {"_value": p}
             except Exception:
                 args = {"_raw": raw_args}
-        result = _span_attr(sp, "output.value", "tool.result", "output") or ""
+        result = _span_attr(sp, *_RESULT_KEYS)
+        if result is None:
+            result = ""
+        elif not isinstance(result, str):
+            result = json.dumps(result, default=str)
         start = (sp.get("start_time") if isinstance(sp, dict)
                  else getattr(sp, "start_time", None))
-        rows.append((start, ToolCall(name=name, args=args, result=str(result))))
+        rows.append((start, ToolCall(name=name, args=args, result=result)))
     # order by start time when present (None sorts stable/last)
     rows.sort(key=lambda r: (r[0] is None, r[0]))
     return AgentSession(tool_calls=[tc for _s, tc in rows],
